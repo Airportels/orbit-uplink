@@ -116,6 +116,13 @@ function withHints(e) {
   return e;
 }
 
+/** §41 G9: a member's refusal of a list (not_allowed, or an older server's not_admin) keeps today's hint and points to the Orbiters
+ *  they hold. Only the two lists (slot list, admin seats) use it. */
+function withMemberHint(e) {
+  if (e instanceof McError && (e.code === 'not_allowed' || e.code === 'not_admin')) e.hint = e.hint ? `${e.hint}. The Orbiters you hold: orbit orbiters` : 'The Orbiters you hold: orbit orbiters';
+  return e;
+}
+
 function table(rows) {
   const cols = [
     ['seat id', (s) => s.id], ['name', (s) => (typeof s.name === 'string' && s.name ? s.name : '-')], // §33.4: Seat.name, the display name (slot.name stays the id)
@@ -152,7 +159,7 @@ export async function run(argv) {
   if (sub === 'list') {
     const stationId = stationFor(args, person);
     let rows;
-    try { rows = await mc.call('listSlots', { stationId }); } catch (e) { throw withHints(e); }
+    try { rows = await mc.call('listSlots', { stationId }); } catch (e) { throw withMemberHint(withHints(e)); }
     rows = (Array.isArray(rows) ? rows : rows?.seats ?? []).map(({ keyHash, ...s }) => s); // no hash, whatever the server sent
     if (args.json) { console.log(JSON.stringify(rows)); return 0; }
     if (!rows.length) { console.log(`no slots in station ${stationId} (mint one: orbit slot add --account <label>)`); return 0; }

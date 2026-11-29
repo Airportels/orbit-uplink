@@ -123,6 +123,9 @@ yourself, then start a new session and run /orbit:orbit-setup again.
 **"Git on this Mac doesn't run".** Run `xcode-select --install` in Terminal yourself, then start a new session and run
 /orbit:orbit-setup again.
 
+**"… isn't an Orbiter you may send to".** Run `orbit orbiters` and send to one you hold (the Console's Orbiter page lists them too).
+Your station's own Orbiter, and the web default where your station has none, also take tasks. Never a crewmate's.
+
 **`not_on_path` (Windows).** npm's global folder isn't on your PATH. Press Win+R and run
 `rundll32 sysdm.cpl,EditEnvironmentVariables`. Under your user variables select Path, click Edit, then New, paste the folder setup
 named (skip this if it's already listed), and click OK twice. Then close every terminal window and Claude Code, open a new terminal

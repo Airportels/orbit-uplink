@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // orbit: the Uplink CLI (CONTRACT v0.5.2 §8, §14, §15, §16, §18; §20 (v0.8.0); §24 (v0.10.0); §32.1 lines 9 and 12 (v0.12.0); §33.4, §34.3,
-// §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps). Node 22, ESM.
+// §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
+// orbit orbiters, the status line, the send check). Node 22, ESM.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { UPLINK_VERSION, CONTRACT_VERSION, CLI_ROOT } from '../src/version.js';
@@ -18,6 +19,7 @@ const COMMANDS = {
   admin: () => import('../src/commands/admin.js'),
   send: () => import('../src/commands/send.js'),
   stations: () => import('../src/commands/stations.js'),
+  orbiters: () => import('../src/commands/orbiters.js'), // §41 G6
   inbox: () => import('../src/commands/inbox.js'),
   answer: () => import('../src/commands/answer.js'),
   clear: () => import('../src/commands/clear.js'),
@@ -55,6 +57,8 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
              [--space <id>]                            build in.bundle, create the task, upload, confirm (the orbiter is rung);
                                                        --space <id>: the station (a space) the task lives in (orbit send --help)
   orbit stations [--json]                              the stations (spaces) you are in: id, name, kind, open tasks
+  orbit orbiters [--station s] [--json]                the Orbiters you hold: id, name, state, pool, current task; orbit send takes these
+                                                       (and your station's own Orbiter, or the web default)
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
   orbit inbox [--json] [--all] [--fyi]                 my open items first (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">]          answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;

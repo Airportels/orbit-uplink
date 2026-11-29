@@ -45,9 +45,10 @@ export const UNREACHABLE_WORDS = "can't reach Orbit's sign-in: check the network
  * Returns a valid ID token for the signed-in person, refreshing (and re-writing person.json) when needed; `force` refreshes even a
  * fresh one (orbit setup: "already" means "works"). Errors (OrbitError): not_signed_in (no person.json, or no refresh token),
  * signin_expired (Secure Token refused the refresh token: REFRESH_REFUSED), unreachable (a network error, a timeout, 429 or 5xx;
- * person.json is left as it was), not_signed_in for any other refusal.
+ * person.json is left as it was), not_signed_in for any other refusal. `timeoutMs` bounds the refresh (default 15 s): §41 G7 and G8
+ * give the refresh and the call after it one deadline.
  */
-export async function getIdToken({ config = readConfig(), force = false } = {}) {
+export async function getIdToken({ config = readConfig(), force = false, timeoutMs = 15000 } = {}) {
   const person = requirePerson();
   const now = Date.now();
   if (!force && person.idToken && person.expiresAt && Date.parse(person.expiresAt) - now > 60_000) return person.idToken;
@@ -58,10 +59,10 @@ export async function getIdToken({ config = readConfig(), force = false } = {}) 
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: person.refreshToken }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
-    const why = e.name === 'TimeoutError' ? 'no answer within 15 s' : e.cause?.code ?? e.message;
+    const why = e.name === 'TimeoutError' ? `no answer within ${timeoutMs % 1000 === 0 ? `${timeoutMs / 1000} s` : `${timeoutMs} ms`}` : e.cause?.code ?? e.message;
     throw new OrbitError(`${UNREACHABLE_WORDS} (${why})`, { code: 'unreachable' });
   }
   const j = await res.json().catch(() => ({}));

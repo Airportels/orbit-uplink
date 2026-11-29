@@ -20,14 +20,21 @@
 // §24.5: `--after <taskId>` stacks the task on one of your own tasks in the same project; `--touches a/,b/` (one comma-separated
 // value: a repeated flag keeps only the last) names the folders it writes (absent: the whole repo). Mission Control's folder check
 // may stack it by itself (after, auto) or refuse it (folder_busy: the ids, and both ways out). A waiting send says so.
+// §41 G8 (v0.13.5): a new send checks the Orbiter first (checkPick), once every usage check has passed (the --mode and --line values
+// among them, moved up from ownRepoRefs; the --subject or --project name; the --repo path) and before anything is fetched, built or
+// created: listSendChoices as the signed-in person (one 10 s deadline with the token refresh). An id not among its choices is
+// orbiter_not_yours, a choice with ok: false its why, each in Mission Control's words (PICK_WORDS); listSendChoices' not_allowed, and
+// with --space its 404 or station_archived, are refused as today. Anything else skips the check with one note: Mission Control is
+// the gate, and createTask's own refusals for these codes print the same line (withSendHints). Never on --resume.
 import { readFileSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
-import { requireSeat } from '../store.js';
-import { seatClient } from '../mc.js';
+import { requireSeat, readPerson } from '../store.js';
+import { seatClient, personClient } from '../mc.js';
+import { getIdToken } from '../auth.js';
 import { OrbitError, McError } from '../errors.js';
 import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
-import { resolveSendRefs } from '../repo.js';
+import { resolveSendRefs, lineFor } from '../repo.js';
 import { putBundle } from '../bundle.js';
 import { isGitRepo, repoRoot, isClean } from '../git.js';
 import { completeSeat } from './seat.js';
@@ -49,6 +56,8 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --install-cmd <c>, --test-cmd <c>, --review-by <x>
   --resume <taskId>     finish an interrupted send
   --json                one JSON line: the task, its branches, its spaceId and the bundle
+
+  The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
 `;
 const s12 = (sha) => String(sha).slice(0, 12);
 
@@ -125,11 +134,69 @@ function spaceRefusal(e, { space, after }) {
   return new OrbitError(words[0], { code: e.code, exitCode: 1, hint: words[1] });
 }
 
-/** createTask's §24 refusals, with what to do next (the codes and details are Mission Control's, §24.2, 24.5, 24.6). */
+/**
+ * §41 G8: the pick's refusals in Mission Control's words, one table (a listSendChoices choice carries only its `why` code), so a
+ * refusal for an orbiter seat of the station reads the same whichever side caught it: code → [words(id, pool), hint]. The words are
+ * §30's, unchanged (G3; orbiter_not_yours is G3's device template, byte for byte). account_held never names the account.
+ */
+export const PICK_WORDS = Object.freeze({
+  orbiter_not_yours: [(id) => `${id} isn't an Orbiter you may send to here: send to one you hold (the Console's Orbiter page lists them), the space's own Orbiter, or the web default where the space has none`, 'see orbit orbiters for the Orbiters you hold'],
+  account_held: [(id) => `${id}'s cloud account is on hold: it finishes what it's on and takes no new tasks until an admin releases it`, 'send to another of yours (orbit orbiters)'],
+  pool_paused: [(id, pool) => `${id} runs on the ${pool} pool, which is paused: it takes no new tasks until an admin resumes it`, 'send to another of yours (orbit orbiters)'],
+  orbiter_not_connected: [(id) => `your Orbiter ${id} isn't connected (no doorbell, or it has never run): start it, or pick another`, 'see orbit orbiters'],
+  station_orbiter_gone: [() => "this station's Orbiter is no longer available; a manager picks another in its settings", 'send to one you hold (orbit orbiters)'],
+  no_default_orbiter: [(id) => `the web default orbiter ${id} is gone or retired: an admin sets another (setWebConfig)`, 'send to one you hold (orbit orbiters)'],
+  no_doorbell: [(id) => `orbiter ${id} has no doorbell registered: it must call heartbeat with { doorbell: { repo, pr } } before it can be rung`, 'see orbit orbiters'],
+});
+/** G8's skip: the one note, when the check can't be run (Mission Control checks anyway). */
+export const PICK_SKIP_NOTE = 'note: Mission Control checks the Orbiter when the task is created';
+const PICK_CHECK_MS = 10_000;
+
+/** A local refusal of the pick: Mission Control's words, ending ` [<code>]` as its own do (mc.js), exit 1. */
+function pickRefusal(code, id, pool) {
+  const [words, hint] = PICK_WORDS[code] ?? [(x) => `${x} can't take a task now (${code})`, 'see orbit orbiters'];
+  return new OrbitError(`${words(id, pool)} [${code}]`, { code, exitCode: 1, hint });
+}
+
+/**
+ * §41 G8: the Orbiter the sender picked, checked as Mission Control will (listSendChoices { stationId, spaceId? }, the pick it runs,
+ * G4) before anything is fetched, built or created. Throws on a refusal; prints the skip note (say) and returns when it can't ask:
+ * no person.json (or one that can't be read), another person's seat, no token, or any answer but a refusal (it never refuses without
+ * Mission Control's answer).
+ */
+async function checkPick({ seat, orbiterId, space, say }) {
+  let answer;
+  try {
+    const person = readPerson(); // in the try: a person.json that isn't valid JSON (bad_store_file) is a skip, as none is
+    if (!person || (seat.handle && seat.handle !== person.handle)) { say(PICK_SKIP_NOTE); return; }
+    const until = Date.now() + PICK_CHECK_MS; // one deadline: the token refresh and the call
+    const token = await getIdToken({ timeoutMs: PICK_CHECK_MS });
+    const left = until - Date.now();
+    if (left <= 0) { say(PICK_SKIP_NOTE); return; }
+    answer = await personClient(token, { timeoutMs: left }).call('listSendChoices', { stationId: seat.stationId, ...(space !== undefined && { spaceId: space }) });
+  } catch (e) {
+    if (e instanceof McError && e.code === 'not_allowed') throw e; // the permission hint, as it is
+    if (space !== undefined && e instanceof McError && (e.code === 'not_found' || e.code === 'station_archived')) throw spaceRefusal(e, { space });
+    say(PICK_SKIP_NOTE);
+    return;
+  }
+  const choices = Array.isArray(answer?.choices) ? answer.choices : null;
+  if (!choices) { say(PICK_SKIP_NOTE); return; }
+  const c = choices.find((x) => x?.id === orbiterId);
+  if (!c) throw pickRefusal('orbiter_not_yours', orbiterId); // any id not listed, a typo included (createTask: bad_assignee)
+  if (c.ok === false) throw pickRefusal(typeof c.why === 'string' && c.why ? c.why : 'unknown', orbiterId, c.pool);
+}
+
+/** createTask's §24 refusals, with what to do next (the codes and details are Mission Control's, §24.2, 24.5, 24.6); §41's pick
+ *  refusals as one line in Mission Control's words, as the check prints them. */
 function withSendHints(e, { after, space }) {
   const words = spaceRefusal(e, { space, after });
   if (words) return words;
   if (!(e instanceof McError)) return e;
+  if (PICK_WORDS[e.code]) { // §41 G8: Mission Control's message as it came, without the `createTask:` prefix and the HTTP status
+    const message = typeof e.body === 'object' && typeof e.body?.error?.message === 'string' ? e.body.error.message : e.message;
+    return new OrbitError(`${message} [${e.code}]`, { code: e.code, exitCode: 1, hint: PICK_WORDS[e.code][1] });
+  }
   const d = (e.body && typeof e.body === 'object' ? e.body.error?.details : null) ?? {};
   const ids = Array.isArray(d.taskIds) ? d.taskIds : [];
   switch (e.code) {
@@ -248,12 +315,16 @@ export async function run(argv) {
   const hasRepo = args.repo && args.repo !== true;
   if (hasSubject === hasRepo) throw new OrbitError(`say one of --subject <name> or --repo <path> --project <name>\nusage: ${USAGE}`, { exitCode: 2 });
   if (hasSubject && args.line !== undefined) throw new OrbitError('--line is for --repo sends (a subject\'s line is always main)', { exitCode: 2 });
+  // §41 G8: the --mode and --line values are usage checks, so they come before the Orbiter check (ownRepoRefs tests them again)
+  if (hasRepo && args.mode && args.mode !== true && !['full', 'snapshot'].includes(String(args.mode))) throw new OrbitError('--mode must be full or snapshot', { exitCode: 2 });
+  if (hasRepo && args.line && args.line !== true) lineFor(String(args.line)); // an empty --line is the default line, as ownRepoRefs reads it
   const stack = stacking(args, hasSubject);
 
   const stationId = seat.stationId;
   let spec, body, root = null, refs = null;
   if (hasSubject) {
     const name = checkName(String(args.subject), 'subject');
+    await checkPick({ seat, orbiterId, space, say }); // §41 G8: after every usage check, before anything is built
     spec = { kind: 'norepo', subject: { name } };
     body = { kind: 'norepo', subject: { name } };
   } else {
@@ -261,6 +332,7 @@ export async function run(argv) {
     const repoPath = resolve(String(args.repo));
     if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository`, { exitCode: 2 });
     root = repoRoot(repoPath);
+    await checkPick({ seat, orbiterId, space, say }); // §41 G8: before ownRepoRefs fetches and buildBundle builds
     if (!isClean(root) && !args['allow-dirty']) say('note: the working tree has uncommitted changes; only committed work (HEAD) is sent');
     let mode;
     ({ mode, refs } = ownRepoRefs({ root, args, say }));

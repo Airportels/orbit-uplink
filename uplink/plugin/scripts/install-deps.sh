@@ -225,10 +225,14 @@ LOCK_ERR=""
 OWN_LOCK=0
 
 # The lock's "pid start" into LOCK_PID and LOCK_START; 1 when there is no lock file or it can't be read.
+# 0: read (an empty or half-written lock names no pid, so it reads as dead); 1: no lock file is there (none, or it went while being
+# read); 2: one is there that isn't a regular, readable file.
 read_lock() {
   LOCK_PID=""; LOCK_START=""
-  [ -f "$LOCK" ] && [ -r "$LOCK" ] || return 1
-  { read -r LOCK_PID LOCK_START || [ -n "$LOCK_PID" ]; } < "$LOCK" 2>/dev/null || return 1
+  [ -e "$LOCK" ] || return 1
+  [ -f "$LOCK" ] && [ -r "$LOCK" ] || return 2
+  read -r LOCK_PID LOCK_START 2>/dev/null < "$LOCK"
+  [ -f "$LOCK" ] || return 1
   return 0
 }
 
@@ -247,23 +251,37 @@ cleanup() {
 }
 
 # install's lock: <ORBIT_HOME or ~/.orbit>/install-deps.lock, "pid start". 0: taken. 1 (BUSY=1): a lock file is there, can be read,
-# and names a live pid under 30 minutes old. 2: the lock can't be created (LOCK_ERR is the line that says why). A dead or stale
-# lock is read again just before it is removed, so a run that took it over meanwhile keeps it.
+# and names a live pid under 30 minutes old. 2: the lock can't be created (LOCK_ERR is the line that says why): no lock is there
+# after the last try, or one is there that isn't a regular, readable file. A dead or stale lock (an empty one too: it names no pid)
+# is read again just before it is removed, so a run that took it over meanwhile keeps it. S39-2: a create that failed while no lock
+# is there any more (it went between the two) is tried again, up to 4 tries in all. S39-3: two runs can both take over the same
+# dead lock (each read it, then one removed the other's new lock); so a run that removed a stale lock itself waits a moment after
+# taking the lock and reads it again: no longer its own, it backs off (BUSY=1, ownership dropped).
 take_lock() {
-  local home="${ORBIT_HOME:-$HOME/.orbit}" now try=0 err seen
+  local home="${ORBIT_HOME:-$HOME/.orbit}" now try=0 err seen rc removed=0
   "$MKDIR" -p "$home" 2>/dev/null
   LOCK="$home/install-deps.lock"
-  while [ "$try" -lt 3 ]; do
+  while [ "$try" -lt 4 ]; do
     now=$("$DATE" +%s)
-    if err=$( { set -C; printf '%s %s\n' "$$" "$now" > "$LOCK"; } 2>&1 ); then LOCK_ID="$$ $now"; OWN_LOCK=1; return 0; fi
+    if err=$( { set -C; printf '%s %s\n' "$$" "$now" > "$LOCK"; } 2>&1 ); then
+      LOCK_ID="$$ $now"; OWN_LOCK=1
+      if [ "$removed" -eq 1 ]; then
+        "$SLEEP" 1
+        if ! read_lock || [ "$LOCK_PID $LOCK_START" != "$LOCK_ID" ]; then OWN_LOCK=0; return 1; fi
+      fi
+      return 0
+    fi
     err=$(last_line "$err")
     err="${err##*: }"
     LOCK_ERR="can't create $LOCK${err:+: $err}"
-    [ -e "$LOCK" ] || return 2
-    if ! read_lock; then LOCK_ERR="can't read $LOCK"; return 2; fi
-    if lock_live "$now"; then return 1; fi
-    seen="$LOCK_PID $LOCK_START"
-    if read_lock && [ "$LOCK_PID $LOCK_START" = "$seen" ]; then "$RM" -f "$LOCK" 2>/dev/null; fi
+    read_lock
+    rc=$?
+    if [ "$rc" -eq 2 ]; then LOCK_ERR="can't read $LOCK"; return 2; fi
+    if [ "$rc" -eq 0 ]; then
+      if lock_live "$now"; then return 1; fi
+      seen="$LOCK_PID $LOCK_START"
+      if read_lock && [ "$LOCK_PID $LOCK_START" = "$seen" ]; then "$RM" -f "$LOCK" 2>/dev/null && removed=1; fi
+    fi
     try=$((try + 1))
   done
   return 2

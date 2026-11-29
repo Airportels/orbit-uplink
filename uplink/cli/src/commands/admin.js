@@ -33,6 +33,13 @@ function withHints(e) {
   return e;
 }
 
+/** §41 G9: a member's refusal of a list (not_allowed, or an older server's not_admin) keeps today's hint and points to the Orbiters
+ *  they hold. Only the two lists (slot list, admin seats) use it. */
+function withMemberHint(e) {
+  if (e instanceof McError && (e.code === 'not_allowed' || e.code === 'not_admin')) e.hint = e.hint ? `${e.hint}. The Orbiters you hold: orbit orbiters` : 'The Orbiters you hold: orbit orbiters';
+  return e;
+}
+
 /** A yes/no question on the controlling terminal; exit 2 without one (pass --yes to skip the question), and always on win32 (W26). */
 export function confirmOnTerminal(question, o = {}) {
   if (isWindows(o)) throw new OrbitError(WIN_NO_TERMINAL, { exitCode: 2, code: 'no_terminal' });
@@ -94,7 +101,7 @@ export async function run(argv) {
   if (sub === 'seats') {
     const stationId = stationFor(args, person);
     let rows;
-    try { rows = await mc.call('listSeats', { stationId, ...(args.all && { includeRetired: true }) }); } catch (e) { throw withHints(e); }
+    try { rows = await mc.call('listSeats', { stationId, ...(args.all && { includeRetired: true }) }); } catch (e) { throw withMemberHint(withHints(e)); }
     rows = (Array.isArray(rows) ? rows : rows?.seats ?? []).map(({ keyHash, ...s }) => s); // no hash, whatever the server sent
     if (args.json) { console.log(JSON.stringify(rows)); return 0; }
     if (!rows.length) { console.log(`no seats in station ${stationId}`); return 0; }

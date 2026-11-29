@@ -13,7 +13,9 @@
 # - ORBIT_TEST_WINGET is the winget to run ("none", or unset: no winget);
 # - ORBIT_TEST_REG is a file of "HKLM\SOFTWARE\Node.js=<InstallPath>" lines that stands in for the registry;
 # - a winget stub's last output line "ORBIT_TEST_EXIT=<code>" stands in for its exit code (a stub can't exit 0x8A15010C);
-# - ORBIT_TEST_PATHEXT stands in for PATHEXT where node is looked up, so a stub node.cmd is found as on Windows.
+# - ORBIT_TEST_PATHEXT stands in for PATHEXT where node is looked up, so a stub node.cmd is found as on Windows;
+# - ORBIT_TEST_LOCK_GONE removes the lock on the first try, after the create failed and just before it is read (another install
+#   removing it in that moment).
 # node and git are found on PATH as always, so a test puts its stubs on PATH.
 
 param([string]$Command = '')
@@ -361,9 +363,17 @@ function Get-OrbitHome {
   return [System.IO.Path]::Combine($h, '.orbit')
 }
 
-# The lock's text, or $null when it is not there or can't be read.
+# The lock's text, or $null when it is not there or can't be read. S39-3: $script:LockReadWhy then says why: 'denied' (an
+# UnauthorizedAccessException: truly unreadable), 'gone' (FileNotFound, DirectoryNotFound) or 'held' (another IOException: briefly
+# held, as a lock its creator still has open).
+$script:LockReadWhy = $null
 function Read-Lock([string]$Path) {
-  try { return [System.IO.File]::ReadAllText($Path) } catch { return $null }
+  $script:LockReadWhy = $null
+  try { return [System.IO.File]::ReadAllText($Path) }
+  catch [System.UnauthorizedAccessException] { $script:LockReadWhy = 'denied'; return $null }
+  catch [System.IO.FileNotFoundException] { $script:LockReadWhy = 'gone'; return $null }
+  catch [System.IO.DirectoryNotFoundException] { $script:LockReadWhy = 'gone'; return $null }
+  catch { $script:LockReadWhy = 'held'; return $null }
 }
 
 # A lock is live (BUSY) only when it could be read, names a running process, and is less than 30 minutes old.
@@ -388,13 +398,18 @@ function Get-ErrorText($Err) {
 }
 
 # <ORBIT_HOME or ~/.orbit>\install-deps.lock, holding this pid and the start time. Returns State held (with Path and Body),
-# busy (another live install holds it), or failed (with Error: the lock can't be written and no live lock is there).
+# busy (another live install holds it), or failed (with Error: the lock can't be written and no live lock is there). S39-2: a lock
+# that names no pid (an empty one, left by a disk-full write) is dead and taken over; a create that failed while no lock is there
+# any more is tried again (4 tries in all); failed only when no lock is there after the last try, or for one that truly can't be
+# read (not a regular file, or not readable), which is left alone.
 function Enter-Lock {
   $dir = Get-OrbitHome
   $path = [System.IO.Path]::Combine($dir, 'install-deps.lock')
   $body = ('{0}' -f $PID) + "`n" + [DateTime]::UtcNow.ToString('o') + "`n"
   $err = 'unknown error'
-  for ($try = 0; $try -lt 3; $try++) {
+  $tries = 4
+  for ($try = 0; $try -lt $tries; $try++) {
+    $last = ($try -eq $tries - 1)
     $fs = $null
     try {
       [void][System.IO.Directory]::CreateDirectory($dir)
@@ -415,13 +430,32 @@ function Enter-Lock {
       Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue                # this run's own half-written lock
       break
     }
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { break }                    # no lock there: it can't be written
+    if (-not (Test-Path -LiteralPath $path)) { continue }                                # no lock there (it went): try again
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { break }                    # not a regular file: it can't be taken
+    if ($TestMode -and $env:ORBIT_TEST_LOCK_GONE -and $try -eq 0) { Remove-Item -LiteralPath $path -Force }
     $seen = Read-Lock $path
+    if ($null -eq $seen) {
+      # S39-3: a $null read is not final. Gone (it went since the create): try again. Truly unreadable (access denied): fail, and
+      # leave the file. Briefly held (its creator still has it open): wait a little and try again; only the last try fails.
+      if ($script:LockReadWhy -eq 'gone' -or -not (Test-Path -LiteralPath $path)) { continue }
+      if ($script:LockReadWhy -eq 'denied' -or $last) { break }
+      Start-Sleep -Milliseconds 100
+      continue
+    }
     if (Test-LockLive $seen) { return @{ State = 'busy' } }
-    # a dead, old or unreadable lock: read it again just before removing it, so a lock another install took meanwhile stays
+    # a dead or old lock (one that names no pid too): read it again just before removing it, so a lock another install took
+    # meanwhile stays
     $again = Read-Lock $path
     if ($again -cne $seen) { continue }
-    try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop } catch { $err = Get-ErrorText $_; break }
+    try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop } catch {
+      # S39-3: another install removed it first (gone: try again), or it is briefly held: try again while tries remain; the
+      # error is kept for the final message
+      $err = Get-ErrorText $_
+      if (-not (Test-Path -LiteralPath $path)) { continue }
+      if ($last) { break }
+      Start-Sleep -Milliseconds 100
+      continue
+    }
   }
   return @{ State = 'failed'; Error = ('install-deps: cannot write the lock ' + $path + ': ' + $err) }
 }

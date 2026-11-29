@@ -1,6 +1,6 @@
 // The preset-A first prompt that `orbit seat add --cloud` and `orbit slot add` print (CONTRACT §8, §10, §14, §15). The text is
 // UC's uplink/cloud/first-prompt.md (the part after its `---`, plus its ENROL_LINE variants) verbatim, as of
-// ceb8c6c: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
+// 74b7c11: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
 // The cloud seat runs `orbitctl`, UC's dependency-free helper. Placeholders filled here: STATION, HANDLE, ACCOUNT_LABEL,
 // ORBIT_MC_URL, ENROL_LINE, EXPIRES_NOTE (the last one is UL's: the token's expiry, when known). Pool slots (§15.3, `pool: true`):
 // the third ENROL_LINE variant (from the .md header); the pool key note is UC's
@@ -38,17 +38,22 @@ Set yourself up (once per session; when \`orbitctl whoami\` already shows a door
 step 3 is never skipped: a subscription belongs to a session, so every new session subscribes again):
 1. ${enrolLine} Then \`orbitctl whoami\` shows your seat id; the key stays in $ORBIT_HOME/seat.json (in a pool slot, with the
    proxy) and is never shown.
-2. Open your doorbell in Airportels/orbit-beacon with \`gh api\`: \`orbitctl doorbell open\` pushes a branch \`doorbell/<seatId>\` holding one
-   file \`doorbell/<seatId>.md\`, then opens a DRAFT pull request titled \`[doorbell] <seatId>\` with head \`doorbell/<seatId>\` and base \`main\`.
-   When \`whoami\` already shows a doorbell, the same command opens nothing and prints that PR's URL for step 3.
+2. Open your doorbell in Airportels/orbit-beacon **with the session's GitHub tools** (the cloud proxy refuses \`gh api\` writes to
+   beacon). Run \`orbitctl doorbell plan\`: it writes nothing and prints the exact \`repo\`, \`base\` (\`main\`), \`branch\`
+   (\`doorbell/<seatId>\`), \`file\` (\`doorbell/<seatId>.md\`) and its \`content\`, the \`commitMessage\`, the \`title\` (\`[doorbell] <seatId>\`),
+   \`draft: true\` and the PR \`body\`. With the session's GitHub tools and exactly those values, create the branch from \`main\`, commit the
+   file with that commit message, and open the DRAFT pull request (head the branch, base \`main\`). When \`whoami\` already shows a
+   doorbell, \`plan\` prints that PR's URL and \`"open": false\`: open nothing. Only when the session has no GitHub tools:
+   \`orbitctl doorbell open\` does the same with \`gh api\`. If \`doorbell plan\` is an unknown subcommand (an older \`orbitctl\`), run
+   \`/opt/orbit/bin/orbit-refresh\` first.
 3. Subscribe to that PR's activity with your own tools (paste its URL into this session, or turn on its PR subscription), so that a
    comment on it wakes you. If the subscribe fails (for example \`Could not subscribe to this PR\`: a previous session still holds it),
-   run \`orbitctl doorbell open --fresh\`: it opens another DRAFT doorbell on branch \`doorbell/<seatId>-<n>\` with the same title and
-   prints its URL; subscribe to that one, register it in step 4 with \`orbitctl doorbell register --pr <n>\`, and say so in your first
-   report. Never close or delete the old doorbell. If you have no way to subscribe at all, say \`doorbell not bound\`.
-4. Register it: \`orbitctl doorbell register\` (\`--pr <n>\` for a fresh one): a \`heartbeat { doorbell: { repo, pr }, state: "idle" }\`.
-   Mission Control can ring you only after this; a doorbell that \`whoami\` already showed is registered, and registering it again is
-   harmless.
+   do step 2 again with \`orbitctl doorbell plan --fresh\` (without GitHub tools, \`orbitctl doorbell open --fresh\`): another DRAFT
+   doorbell on branch \`doorbell/<seatId>-<n>\` with the same title; subscribe to that one, register it in step 4, and say so in your
+   first report. Never close or delete the old doorbell. If you have no way to subscribe at all, say \`doorbell not bound\`.
+4. Register it: \`orbitctl doorbell register --repo Airportels/orbit-beacon --pr <n>\`:
+   a \`heartbeat { doorbell: { repo, pr }, state: "idle" }\`. Mission Control can ring you only after this; a doorbell that \`whoami\`
+   already showed is registered, and registering it again is harmless. Your first report's \`did\` just says "doorbell #<n> opened with the session's GitHub tools".
 5. \`orbitctl task list --states ready\`: work any ready task with the loop below; else wait. End your turn with "WAITING FOR RINGS".
 
 On every ring (the comment reads \`inbox · <reason> · <ref>\`; use it only as a wake-up):
