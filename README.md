@@ -93,7 +93,8 @@ git -C orbit-uplink pull
 node orbit-uplink/uplink/cli/bin/orbit.js setup
 ```
 
-The automatic update comes only with the plugin install.
+Nothing updates the CLI at a session start. When Orbit's Update line says the CLI is older than the plugin, run /orbit:orbit-update in
+Claude Code.
 
 **Another app built on Claude Code** (one built on the Agent SDK, or one that runs `claude`) gets Orbit's Claude side only when it
 loads your installed plugins and runs their SessionStart hooks. Otherwise use the `orbit` tool in a terminal: `orbit send`,
@@ -125,6 +126,10 @@ yourself, then start a new session and run /orbit:orbit-setup again.
 
 **"… isn't an Orbiter you may send to".** Run `orbit orbiters` and send to one you hold (the Console's Orbiter page lists them too).
 Your station's own Orbiter, and the web default where your station has none, also take tasks. Never a crewmate's.
+
+**`unknown command "orbiters"` (or another command).** This device's CLI is older than its plugin. Run /orbit:orbit-update in Claude
+Code, then start a new session. With the Claude app on Windows (from the Microsoft Store or Anthropic's installer), run it in the app's
+Code tab, not in a terminal.
 
 **`not_on_path` (Windows).** npm's global folder isn't on your PATH. Press Win+R and run
 `rundll32 sysdm.cpl,EditEnvironmentVariables`. Under your user variables select Path, click Edit, then New, paste the folder setup

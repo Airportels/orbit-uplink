@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "orbit",
-      "description": "Uplink: makes this Claude Code session an Orbit seat. SessionStart hook (station, seat, version, update notice, pending counts), /orbit-setup, /orbit-send, /orbit-inbox, /orbit-pull, /orbit-status, and the orbit-watch skill. /orbit:orbit-setup installs the orbit CLI (uplink/cli).",
+      "description": "Uplink: makes this Claude Code session an Orbit seat. SessionStart hook (station, seat, version, update notice, pending counts), /orbit-setup, /orbit-update, /orbit-send, /orbit-inbox, /orbit-pull, /orbit-status, and the orbit-watch skill. /orbit:orbit-setup installs the orbit CLI (uplink/cli), and /orbit:orbit-update brings it to the plugin's version.",
       "source": "./uplink/plugin",
       "category": "productivity",
       "homepage": "https://github.com/Airportels/orbit-uplink",

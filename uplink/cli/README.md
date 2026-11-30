@@ -2,8 +2,8 @@
 
 `orbit` makes a Mac or a Windows PC an Orbit seat: it signs you in, enrols this device, sends work to Orbiters (cloud Claude Code
 sessions), and brings their results home. Node 22 or newer, ESM, one dependency (`firebase`, for the ring listener). The Claude Code
-plugin in `../plugin` wraps it: the SessionStart block, `/orbit:orbit-setup`, `/orbit:orbit-send`, `/orbit:orbit-inbox`,
-`/orbit:orbit-pull`, `/orbit:orbit-status` and the `orbit-watch` skill.
+plugin in `../plugin` wraps it: the SessionStart block, `/orbit:orbit-setup`, `/orbit:orbit-update`, `/orbit:orbit-send`,
+`/orbit:orbit-inbox`, `/orbit:orbit-pull`, `/orbit:orbit-status` and the `orbit-watch` skill.
 
 ## Set up a device
 
@@ -60,6 +60,7 @@ To undo the install in your own folder: remove the line ending in `# added by or
 
 ```
 orbit setup [--station <s>] [--account <label>] [--config <file>] [--json]   set this device up, or repair it (above)
+orbit setup --cli-only [--json]   bring only this CLI to this copy's version and check it (in Claude Code: /orbit:orbit-update, which brings it to the plugin's version)
 orbit login                                           Google sign-in in the browser → ~/.orbit/person.json. Any Google account an admin invited;
                                                       a refusal says why (not invited, a domain Orbit doesn't take, an unverified email),
                                                       exits 1 and leaves person.json as it was
@@ -181,6 +182,4 @@ error, 3 a listen error, 4 `--timeout`, 130 / 143 stopped. `--since last` wakes 
 `orbit login` serves its page on a one-shot local server; the page's callback must carry the login's random state, so no other page
 can post a token to it.
 
-`orbit update` updates the marketplace and the plugin, reinstalls this CLI as a copy from the plugin's clone, where the running
-`orbit` lives (your own folder, `~/.orbit/npm`, when it runs from there; else Node's global folder), and checks `orbit --version`,
-all within 60 seconds; the SessionStart hook runs it when a newer Uplink is out.
+`orbit update` updates the marketplace and the plugin when there is a marketplace clone. It installs this CLI as a copy of the version given by `--to`, or else the latest one Mission Control names (from the clone when it holds that version, else from the source copy), where the running `orbit` lives, and checks the orbit a new session runs. It has up to 375 seconds. Nothing updates the CLI at a session start: when Orbit's Update line says the CLI is older than the plugin, run /orbit:orbit-update in Claude Code.

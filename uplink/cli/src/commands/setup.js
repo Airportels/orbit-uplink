@@ -9,6 +9,10 @@
 // exactly one JSON object, { steps: [{ step, result, note }], seatId, handle, stationId, failed?: { step, code, fix }, status? }, on
 // exit 0 and on exit 1, and the sign-in URL and progress go to stderr. It never prints a seat key, a token or an email address.
 // Exit: 0 when every step is done or already; 1 when a step fails; 2 for bad usage.
+// §42 U10, U11 (v0.13.6): `orbit setup --cli-only [--json]` (what /orbit:orbit-update runs, through the plugin's launcher) brings only
+// this CLI to this copy's version: check, cli, then verify (the orbit a new session runs, platform.sessionOrbit, answers this
+// version and loads its dependencies). No other step, no status block and no LAST_LINE; it stops with "Update stopped at <step>"
+// or ends "Orbit's CLI is now Uplink <v>"; every fix ends "run /orbit:orbit-update again" (cliOnlyFix).
 // Step 2 (V69, M31 call 16): when Node's global folder can't be written without admin rights, the CLI goes in the person's own folder,
 // $ORBIT_HOME/npm (by default ~/.orbit/npm), and one PATH line goes in the shell's startup file (~/.zshenv; for bash, ~/.bashrc and
 // the login file bash reads), named in the step's note. Never `sudo`, never `npm config set`. In Node's global folder, another
@@ -27,17 +31,19 @@ import { getIdToken, UNREACHABLE_WORDS } from '../auth.js';
 import { personClient, mcCall } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
 import { UPLINK_VERSION, CLI_ROOT, compareVersions } from '../version.js';
-import { installCli, cloneDirs, ownPrefix, insideDir } from './update.js';
+import { installCli, cloneDirs, ownPrefix, insideDir, CLI_STEP_MS } from './update.js';
 import { signInAndRegister, refusalWords } from './login.js';
 import { enrolWithToken } from './seat.js';
 import { collectStatus, formatBlock } from './status.js';
 import * as platform from '../platform.js';
 
 export const STEPS = Object.freeze(['check', 'cli', 'config', 'signin', 'seat', 'status']);
-const USAGE = 'orbit setup [--station <s>] [--account <label>] [--config <file>] [--json]';
-const OPTIONS = ['station', 'account', 'config', 'json', 'emulator-user'];
-/** §35.2 step 2: the install's own budget (not update.js' 60 seconds). */
-export const CLI_STEP_MS = 180_000;
+/** §42 U10: --cli-only's steps. */
+export const CLI_ONLY_STEPS = Object.freeze(['check', 'cli', 'verify']);
+const USAGE = 'orbit setup [--station <s>] [--account <label>] [--config <file>] [--json] | orbit setup --cli-only [--json]';
+const OPTIONS = ['station', 'account', 'config', 'json', 'emulator-user', 'cli-only'];
+/** §35.2 step 2: the install's own budget (§42 U20: it lives in update.js now). */
+export { CLI_STEP_MS };
 export const LAST_LINE = 'Start a new Claude Code session to load Orbit.';
 /** §35.2 step 4: not_invited's words in setup (34.3's others are login's). */
 export const SETUP_NOT_INVITED = 'Orbit is invite only: ask an admin to invite your Google account, then run /orbit:orbit-setup (or orbit setup) again';
@@ -83,19 +89,6 @@ export function writableDir(prefix) {
     if (up === p) return false;
     p = up;
   }
-}
-
-/**
- * `orbit --version --check-deps` of an installed orbit: { version, ok, out }. POSIX: the shim `bin` (as 0.13.0); win32: node +
- * the install's orbit.js (W6b), never its .cmd shim.
- */
-function probe(bin, o = {}) {
-  const c = platform.ctx(o);
-  const opts = { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] };
-  const r = c.win ? platform.runOrbit(bin, ['--version', '--check-deps'], opts, c) : c.run(bin, ['--version', '--check-deps'], opts);
-  const version = platform.splitLines((r.stdout ?? '').trim())[0] ?? '';
-  const out = `${(r.stdout ?? '').trim()} ${(r.stderr ?? '').trim()}`.trim().replace(/\s+/g, ' ').slice(0, 300);
-  return { version, ok: r.status === 0 && /^\d+\.\d+\.\d+/.test(version), out: out || `exit ${r.status ?? r.error?.code}` };
 }
 
 // ── the six steps: each → { result: 'done' | 'already', note }, or throws StepFailed ──
@@ -204,8 +197,8 @@ function globalOnPath(bin, prefix) {
  * gets the PATH line (ensurePathLine). Node's global folder must be what PATH finds (globalOnPath): a copy there that PATH doesn't
  * find, or finds behind another orbit, fails not_on_path or `shadowed` on every run until that's fixed, and is never installed again.
  */
-export function cli(args = {}, _ctx = {}, o = {}) {
-  if (platform.isWindows(o)) return cliWin(o);
+export function cli(args = {}, ctx = {}, o = {}) {
+  if (platform.isWindows(o)) return cliWin(o, ctx);
   const own = ownPrefix();
   const ownBin = join(own, 'bin', 'orbit');
   const found = which('orbit');
@@ -224,10 +217,11 @@ export function cli(args = {}, _ctx = {}, o = {}) {
   for (const next of candidates) {
     const c = next();
     if (!c) continue;
-    const p = probe(c.bin);
+    const p = platform.probeOrbit(c.bin);
     const cmp = p.ok ? compareVersions(p.version, UPLINK_VERSION) : -1;
     if (cmp < 0) continue;
     if (c.where === 'global') globalOnPath(c.bin, prefix); // PATH doesn't find it, or finds another orbit first: it fails, nothing installed
+    ctx.cliBin = dirname(c.bin); // §42 U11: the kept copy's bin folder, for verify's words
     const where = c.where === 'own' ? `in ${own}` : 'on PATH';
     const note = cmp > 0 ? `orbit ${p.version} ${where} is newer than this copy (${UPLINK_VERSION}): kept` : `orbit ${p.version} ${where} works`;
     if (c.where === 'path') return { result: 'already', note };
@@ -241,7 +235,8 @@ export function cli(args = {}, _ctx = {}, o = {}) {
   const r = installCli(realpathSync(CLI_ROOT), CLI_STEP_MS, toGlobal ? {} : { prefix: own });
   if (!r.ok) fail('install_failed', `installing the CLI failed (${platform.splitLines(r.out).filter(Boolean).pop() ?? `exit ${r.status}`}): run setup again`);
   const bin = join(target, 'bin', 'orbit');
-  const p = probe(bin);
+  ctx.cliBin = dirname(bin); // §42 U11: the installed copy's bin folder, for verify's words
+  const p = platform.probeOrbit(bin);
   if (!p.ok || p.version !== UPLINK_VERSION) fail('bad_install', `the installed orbit (${bin}) isn't this copy (${UPLINK_VERSION}) or can't load its dependencies: ${p.out}`);
   if (toGlobal) {
     globalOnPath(bin, prefix);
@@ -273,11 +268,23 @@ export const REGISTRY_PATH_NOTE = 'orbit is installed; apps started from now on 
  * this process's PATH has no orbit, the registry's machine Path then user Path are searched the same way (an install's shim found
  * there is done or already, with REGISTRY_PATH_NOTE).
  */
-function cliWin(o = {}) {
+function cliWin(o = {}, ctx = {}) {
   const c = platform.ctx(o);
+  // §42 U13, U14: the Claude app's own copies of %APPDATA%\npm, and which side of the app this runs on (only with a package folder)
+  const app = platform.appCopies(c);
+  const side = app.families.length ? platform.storeSide(app.families, c) : null;
+  const Fnpm = side?.side === 'app' ? platform.appNpm(app.packages, side.family, c) : null;
+  const Fcopy = side?.side === 'app' ? app.copies.find((x) => x.family === side.family) : null;
+  const appDataKey = Object.keys(c.env).find((k) => k.toUpperCase() === 'APPDATA');
+  const appDataNpm = appDataKey && c.env[appDataKey] ? c.path.join(c.env[appDataKey], 'npm') : null;
+  // U16, U14: a done or already note ends with a note for each older (or unreadable) app copy, from outside or an unknown side only,
+  // then the side's words; a failed step gets none (fail throws before this)
+  const tail = (note) => [note,
+    ...(side && side.side !== 'app' ? app.copies.filter((x) => !x.version || compareVersions(x.version, UPLINK_VERSION) < 0).map(platform.appCopyNote) : []),
+    ...(side ? [platform.sideWords(side)] : [])].join('; ');
   const found = platform.which('orbit', c);
   let prefix;
-  const globalPrefix = () => (prefix ??= npmPrefix(c));
+  const globalPrefix = () => (prefix ??= ctx.npmPrefix = npmPrefix(c)); // §42 U11: recorded for verify's winShadowedFix
   // → true when only the registry's Path finds it (§39 N9, amends W12): this process's PATH predates the install. Setup only reads.
   const onPath = (L) => {
     const hit = platform.which('orbit', c);
@@ -308,28 +315,53 @@ function cliWin(o = {}) {
   for (const next of candidates) {
     const cand = next();
     if (!cand) continue;
-    const p = probe(cand.js, c);
+    const p = platform.probeOrbit(cand.js, 30_000, c);
     const cmp = p.ok ? compareVersions(p.version, UPLINK_VERSION) : -1;
     if (cmp < 0) continue;
+    // U15: inside the app, %APPDATA%\npm is a merged view: its orbit counts only when the app's own copy answers as well
+    if (Fcopy && appDataNpm && cand.js.toLowerCase() === platform.layout(appDataNpm, c).orbitJs.toLowerCase()) {
+      const own = platform.probeOrbit(platform.layout(Fnpm, c).orbitJs, 30_000, c);
+      if (!(own.ok && compareVersions(own.version, UPLINK_VERSION) >= 0)) continue;
+    }
     // PATH (or, N9, the registry's Path) doesn't find it, or finds another orbit first: it fails, nothing installed
     const viaRegistry = cand.where === 'global' && onPath(cand.L);
+    ctx.cliBin = c.path.dirname(cand.where === 'global' ? cand.L.shim : found); // §42 U11
     const kept = cmp > 0 ? `orbit ${p.version} on PATH is newer than this copy (${UPLINK_VERSION}): kept` : `orbit ${p.version} on PATH works`;
-    return { result: 'already', note: viaRegistry ? `${kept}; ${REGISTRY_PATH_NOTE}` : kept };
+    return { result: 'already', note: tail(viaRegistry ? `${kept}; ${REGISTRY_PATH_NOTE}` : kept) };
   }
   globalPrefix();
+  let root = o.cliRoot;
+  if (!root) { try { root = c.realpath(CLI_ROOT); } catch { root = CLI_ROOT; } }
+  // U15: on the app's side, with npm's prefix at %APPDATA%\npm (no case, no realpath), the install goes to the app's own copy, F.npm
+  if (Fnpm && appDataNpm && prefix.toLowerCase() === appDataNpm.toLowerCase()) {
+    if (!c.isDir(Fnpm)) { try { c.mkdir(Fnpm); } catch { fail('global_not_writable', platform.globalNotWritableWords(Fnpm)); } } // the same words as W11's check below
+    if (platform.underVolta(prefix, c)) fail('node_manager', `npm's global folder ${prefix} is Volta's, which a new terminal doesn't find. ${platform.nodeWords(c)}`);
+    if (!platform.writable(Fnpm, c).ok) fail('global_not_writable', platform.globalNotWritableWords(Fnpm));
+    const r = installCli(root, CLI_STEP_MS, { prefix: Fnpm }, o);
+    if (!r.ok) fail('install_failed', `installing the CLI failed (${platform.splitLines(r.out).filter(Boolean).pop() ?? `exit ${r.status}`}): run setup again`);
+    const LF = platform.layout(Fnpm, c);
+    ctx.cliBin = LF.binDir;
+    const pf = platform.probeOrbit(LF.orbitJs, 30_000, c);
+    if (!pf.ok || pf.version !== UPLINK_VERSION) fail('bad_install', `the installed orbit (${LF.orbitJs}) isn't this copy (${UPLINK_VERSION}) or can't load its dependencies: ${pf.out}`);
+    const L = platform.layout(prefix, c); // the path the app reads
+    const pa = platform.probeOrbit(L.orbitJs, 30_000, c);
+    if (!pa.ok || pa.version !== UPLINK_VERSION) fail('app_copy_hidden', `the Claude app still reads another orbit (${L.orbitJs}: ${pa.ok ? pa.version : 'no answer'}) after ${UPLINK_VERSION} was installed into ${Fnpm}: quit and reopen the Claude app, then run /orbit:orbit-setup again`);
+    const viaRegistry = onPath(L); // PATH against %APPDATA%'s layout, never F.npm's (no realpath across the two)
+    const note = `installed orbit ${UPLINK_VERSION} in the Claude app's own copy of %APPDATA%\\npm (${Fnpm}); terminals on this PC keep their own copy, which a run from a terminal updates`;
+    return { result: 'done', note: tail(viaRegistry ? `${note}; ${REGISTRY_PATH_NOTE}` : note) };
+  }
   if (platform.underVolta(prefix, c)) fail('node_manager', `npm's global folder ${prefix} is Volta's, which a new terminal doesn't find. ${platform.nodeWords(c)}`);
   const w = platform.writable(prefix, c);
   if (!w.ok) fail('global_not_writable', platform.globalNotWritableWords(prefix));
-  let root = o.cliRoot;
-  if (!root) { try { root = c.realpath(CLI_ROOT); } catch { root = CLI_ROOT; } }
   const r = installCli(root, CLI_STEP_MS, {}, o);
   if (!r.ok) fail('install_failed', `installing the CLI failed (${platform.splitLines(r.out).filter(Boolean).pop() ?? `exit ${r.status}`}): run setup again`);
   const L = platform.layout(prefix, c);
-  const p = probe(L.orbitJs, c);
+  ctx.cliBin = L.binDir; // §42 U11
+  const p = platform.probeOrbit(L.orbitJs, 30_000, c);
   if (!p.ok || p.version !== UPLINK_VERSION) fail('bad_install', `the installed orbit (${L.orbitJs}) isn't this copy (${UPLINK_VERSION}) or can't load its dependencies: ${p.out}`);
   const viaRegistry = onPath(L);
   const note = `installed orbit ${UPLINK_VERSION} under ${prefix} (a copy)`;
-  return { result: 'done', note: viaRegistry ? `${note}; ${REGISTRY_PATH_NOTE}` : note };
+  return { result: 'done', note: tail(viaRegistry ? `${note}; ${REGISTRY_PATH_NOTE}` : note) };
 }
 
 function config(args) {
@@ -462,29 +494,69 @@ async function status(args, ctx) {
   return { result: 'done', note: `seat ${s.seat?.seatId} in station ${s.seat?.stationId}, Uplink ${s.uplinkVersion}` };
 }
 
-const RUN = { check, cli, config, signin, seat, status };
+/**
+ * §42 U11, under --cli-only: the orbit a new session runs (platform.sessionOrbit: ORBIT_SESSION_PATH when set, else PATH; then
+ * the fallback folder) must answer this version or newer and load its dependencies. Its failures are one string each, in setup's
+ * form, with no `Fix:` (the stop line adds it): no_orbit when there is none, not_updated when it answers less or nothing.
+ */
+export function verify(args = {}, ctx = {}, o = {}) {
+  const c = platform.ctx(o);
+  const s = platform.sessionOrbit(c);
+  if (!s) fail('no_orbit', `no orbit where a new session looks (PATH, then ${platform.sessionFallback(c)}), though the cli step's copy is in ${ctx.cliBin ?? 'its folder'}: quit and reopen the Claude app (or open a new terminal), then run /orbit:orbit-update again`);
+  const p = platform.probeOrbit(s.file, 30_000, c);
+  if (p.ok && compareVersions(p.version, UPLINK_VERSION) >= 0) {
+    ctx.verified = p.version;
+    return { result: 'done', note: `${s.file}: Uplink ${p.version}` };
+  }
+  const answer = p.ok ? p.version : `nothing: ${p.last}`;
+  const head = `${s.file} answers ${answer}, not ${UPLINK_VERSION}`;
+  if (s.step === 2) fail('not_updated', `no orbit on PATH, and the fallback ${s.file} answers ${answer}, not ${UPLINK_VERSION}: quit and reopen the Claude app (or open a new terminal), then run /orbit:orbit-update again`);
+  if (c.win) fail('not_updated', `${head}: ${platform.winShadowedFix(s.shim, ctx.npmPrefix ?? platform.sessionFallback(c), c)}`); // the W4 shim, never orbit.js
+  fail('not_updated', `${head}: another orbit comes first on PATH (${s.file}): remove it, or put ${ctx.cliBin ?? 'the CLI\'s bin folder'} first on PATH, then run /orbit:orbit-update again`);
+}
 
-export async function run(argv) {
+/**
+ * §42 U10: under --cli-only every fix ends "run /orbit:orbit-update again": one that does already (a final `.` or not) stays; one
+ * ending "run setup again" or "run /orbit:orbit-setup again" has that phrase changed; any other gets ", then run
+ * /orbit:orbit-update again" (or " Then run /orbit:orbit-update again." after a `.`). Applied once, where run records a failure.
+ */
+export function cliOnlyFix(fix) {
+  const s = String(fix);
+  if (/run \/orbit:orbit-update again\.?$/.test(s)) return s;
+  const m = /run (?:setup|\/orbit:orbit-setup) again(\.?)$/.exec(s);
+  if (m) return `${s.slice(0, m.index)}run /orbit:orbit-update again${m[1]}`;
+  return s.endsWith('.') ? `${s} Then run /orbit:orbit-update again.` : `${s}, then run /orbit:orbit-update again`;
+}
+
+const RUN = { check, cli, config, signin, seat, status, verify };
+
+/** `o`: platform.js's context for the steps (tests drive a fake Windows PC through it); none in a real run. */
+export async function run(argv, o = {}) {
   const { parseArgs } = await import('../args.js');
-  const args = parseArgs(argv, { booleans: ['json'] });
+  const args = parseArgs(argv, { booleans: ['json', 'cli-only'] });
   const unknown = Object.keys(args).filter((k) => k !== '_' && !OPTIONS.includes(k));
   const valueless = ['station', 'account', 'config', 'emulator-user'].filter((k) => args[k] === true || args[k] === '');
   if (args._.length || unknown.length || valueless.length) {
     const why = args._.length ? `unexpected "${args._[0]}"` : unknown.length ? `unknown option --${unknown[0]}` : `--${valueless[0]} needs a value`;
     throw new OrbitError(`${why}\nusage: ${USAGE}`, { exitCode: 2 });
   }
+  const cliOnly = Boolean(args['cli-only']);
+  if (cliOnly && Object.keys(args).some((k) => !['_', 'json', 'cli-only'].includes(k))) {
+    throw new OrbitError(`--cli-only takes no option but --json\nusage: ${USAGE}`, { exitCode: 2 }); // §42 U10
+  }
   const json = Boolean(args.json);
   const ctx = { seatId: null, handle: null, stationId: null, status: null, progress: (line) => process.stderr.write(`${line}\n`) };
   const steps = [];
   let failed = null;
-  for (const step of STEPS) {
+  for (const step of cliOnly ? CLI_ONLY_STEPS : STEPS) {
     if (failed) { steps.push({ step, result: 'skipped', note: '' }); continue; }
     try {
-      const r = await RUN[step](args, ctx);
+      const r = await RUN[step](args, ctx, o);
       steps.push({ step, result: r.result, note: r.note });
     } catch (e) {
       const code = e instanceof StepFailed ? e.code : e.code ?? 'error';
-      const fix = e instanceof StepFailed ? e.fix : `${e.message}${e.hint ? ` (${e.hint})` : ''}`;
+      const raw = e instanceof StepFailed ? e.fix : `${e.message}${e.hint ? ` (${e.hint})` : ''}`;
+      const fix = cliOnly ? cliOnlyFix(raw) : raw; // §42 U10: once, here
       failed = { step, code, fix };
       steps.push({ step, result: 'failed', note: fix });
     }
@@ -499,6 +571,11 @@ export async function run(argv) {
     return failed ? 1 : 0;
   }
   for (const s of steps.filter((x) => x.result === 'skipped')) process.stdout.write(`${s.step}: skipped\n`);
+  if (cliOnly) { // §42 U10: no status block, no LAST_LINE
+    if (failed) { process.stdout.write(`\nUpdate stopped at ${failed.step}. Fix: ${failed.fix}\n`); return 1; }
+    process.stdout.write(`\nOrbit's CLI is now Uplink ${ctx.verified}. Start a new Claude Code session to load it.\n`);
+    return 0;
+  }
   if (ctx.status) process.stdout.write(`\n${formatBlock(ctx.status)}\n`);
   if (failed) {
     process.stdout.write(`\nSetup stopped at ${failed.step}. Fix: ${failed.fix}\n`);

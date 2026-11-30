@@ -11,18 +11,23 @@
 // fetch prints why (the URL, the tag, and "check the network and run /orbit:orbit-setup again" where that is the cause) and the paths
 // it tried to stderr, prints nothing on stdout, and exits 1. After a setup that exits 0, it prunes the source copies (X4: the two
 // newest and the one in use stay; never changes the exit code). The plugin root comes from this file (W15a), never CLAUDE_PLUGIN_ROOT.
+// §42 U9 (0.13.6): under `setup --cli-only` (/orbit:orbit-update), a found clone or copy runs only when its version is exactly the
+// plugin's (cliVersionOf): an older one answers --cli-only as an unknown option and carries the old update. Otherwise the source copy
+// at the plugin's version is fetched or reused and run, as above; a failed fetch prints the same words. Plain setup doesn't change.
 import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { findClone, pluginVersion } from '../hooks/find-cli.mjs';
+import { cliVersionOf, findClone, pluginVersion } from '../hooks/find-cli.mjs';
 import { FETCH_TIMEOUT_MS, checkCopy, copyDir, ensureCopy, nodeFirstEnv, progressLine, pruneCopies } from './fetch-cli.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const args = process.argv.slice(2);
 const version = pluginVersion({ root });
 const found = findClone({ root });
-// step 5's copy is taken only when it is one (X3); anything else at that path is ensureCopy's to reuse, replace or refuse
-let js = found.js && (found.step !== 5 || checkCopy(copyDir(version), version)) ? found.js : null;
+const cliOnly = args[0] === 'setup' && args.includes('--cli-only');
+// step 5's copy is taken only when it is one (X3); anything else at that path is ensureCopy's to reuse, replace or refuse; under
+// --cli-only only a CLI at exactly this plugin's version (U9)
+let js = found.js && (found.step !== 5 || checkCopy(copyDir(version), version)) && (!cliOnly || (version && cliVersionOf(found) === version)) ? found.js : null;
 if (!js) {
   if (!version) {
     process.stderr.write(`orbit-setup: this plugin's version couldn't be read from its .claude-plugin/plugin.json (${root}), so Orbit's CLI can't be fetched. Tried:\n${found.tried.map((p) => `  ${p}\n`).join('')}Remove the Orbit plugin (in the Claude app: Customize → Plugins), add it again and run /orbit:orbit-setup again.\n`);

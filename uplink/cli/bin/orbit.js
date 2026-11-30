@@ -37,6 +37,7 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        set this device up in one go: checks Node 22+, git and npm, installs this CLI (a copy),
                                                        the config, the Google sign-in, the ground seat and its status; safe to run again
                                                        (it repairs what is broken). In Claude Code: /orbit:orbit-setup
+  orbit setup --cli-only [--json]                      brings only this CLI to this copy's version (check, cli, verify). In Claude Code: /orbit:orbit-update
   orbit login                                          person Google sign-in (browser); stores ${join(HOME_WORDS, 'person.json')} (Orbit is invite only:
                                                        an admin invites your Google account first)
   orbit seat add --ground [--account <label>]          enrol this device's ground seat
@@ -87,12 +88,15 @@ async function main(argv) {
   if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     console.log(UPLINK_VERSION);
     // §35.2 step 2: --check-deps proves this installed copy can load its npm dependency (orbit watch needs firebase): exit 1 when not
+    // §42 U12: all three of watch.js' modules, in its order; the first that fails is named (never `orbit setup`: an older CLI)
     if (rest.includes('--check-deps')) {
-      try {
-        await import('firebase/app');
-      } catch (e) {
-        process.stderr.write(`orbit: firebase/app can't be loaded from ${CLI_ROOT} (${e.code ?? e.message}): reinstall the CLI (orbit setup)\n`);
-        return 1;
+      for (const m of ['firebase/app', 'firebase/auth', 'firebase/database']) {
+        try {
+          await import(m);
+        } catch (e) {
+          process.stderr.write(`orbit: ${m} can't be loaded from ${CLI_ROOT} (${e.code ?? e.message}): reinstall the CLI (/orbit:orbit-update in Claude Code, or /orbit:orbit-setup)\n`);
+          return 1;
+        }
       }
     }
     return 0;

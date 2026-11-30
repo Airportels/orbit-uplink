@@ -3,12 +3,14 @@
 // runs on, except src/commands/login.js (the browser opener) and src/watch.js (W25's signals); the plugin carries its own copies
 // (uplink/plugin/hooks/find-cli.mjs, W15a). POSIX behaviour is unchanged (W3).
 //
-// Every function takes an optional last argument `o` = { platform, env, exists, mkdtemp, rm, realpath, run, path, execPath }, so a
-// test can be Windows on macOS or Linux (W30). The defaults are process.platform and process.env, a stat-based file check (on POSIX
-// also X_OK), fs.mkdtempSync, fs.rmSync, fs.realpathSync.native, a spawnSync runner (the one seam for every child process) and
-// path.win32 or path.posix by platform.
+// Every function takes an optional last argument `o` = { platform, env, exists, mkdtemp, rm, realpath, run, path, execPath, homedir,
+// listDir, readFile, mkdir }, so a test can be Windows on macOS or Linux (W30). The defaults are process.platform and process.env, a
+// stat-based file check (on POSIX also X_OK), fs.mkdtempSync, fs.rmSync, fs.realpathSync.native, a spawnSync runner (the one seam for
+// every child process), path.win32 or path.posix by platform, os.homedir (§42 U11), and fs.readdirSync, fs.readFileSync and a
+// recursive fs.mkdirSync (§42 U13, U15: the Claude app's own copy on Windows).
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { homedir as osHomedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 import { OrbitError } from './errors.js';
 
@@ -34,6 +36,10 @@ export function ctx(o = {}) {
     run: o.run ?? ((cmd, args, opts) => spawnSync(cmd, args, opts)),
     path: o.path ?? (win ? win32 : posix),
     execPath: o.execPath ?? process.execPath,
+    homedir: o.homedir ?? osHomedir,
+    listDir: o.listDir ?? readdirSync,
+    readFile: o.readFile ?? ((p) => readFileSync(p, 'utf8')),
+    mkdir: o.mkdir ?? ((p) => mkdirSync(p, { recursive: true })),
   };
 }
 
@@ -275,13 +281,141 @@ export function registryPaths(o = {}) {
   return { machine: k.MACHINE ?? '', user: k.USER ?? '' };
 }
 
-/** W4's which over a given Path value instead of the env's (the env's own PATH key, any case, replaced). */
+/** W4's which over a given Path value instead of the env's (the env's own PATH key, any case, replaced): set as `Path` on win32 and
+ *  `PATH` on POSIX (§42 U26: POSIX's pathValue reads only `PATH`). */
 export function whichIn(name, pathStr, o = {}) {
   const c = ctx(o);
   const env = Object.fromEntries(Object.entries(c.env).filter(([k]) => k.toUpperCase() !== 'PATH'));
-  env.Path = pathStr;
+  env[c.win ? 'Path' : 'PATH'] = pathStr;
   return which(name, { ...o, platform: c.platform, env });
 }
+
+/**
+ * §42 U11, U26: the orbit a new session runs, as the hook finds it (W15 steps 1–2, find-cli.mjs installedCandidates). PATH is
+ * ORBIT_SESSION_PATH when that is set, even to '' (searched with whichIn), else the env's (which). POSIX: the PATH hit, else
+ * ${ORBIT_HOME or <homedir>/.orbit}/npm/bin/orbit when it is there. win32: layout(dirname(hit)).orbitJs when it is a file, else
+ * layout(<APPDATA>\npm).orbitJs when that is. → { file, shim, step } (step 1: PATH, 2: the fallback; shim: win32's W4 hit, or the
+ * fallback's orbit.cmd; undefined on POSIX), or null.
+ */
+export function sessionOrbit(o = {}) {
+  const c = ctx(o);
+  const hit = c.env.ORBIT_SESSION_PATH !== undefined ? whichIn('orbit', c.env.ORBIT_SESSION_PATH, c) : which('orbit', c);
+  if (c.win) {
+    if (hit) {
+      const js = layout(c.path.dirname(hit), c).orbitJs;
+      if (c.isFile(js)) return { file: js, shim: hit, step: 1 };
+    }
+    const L = fallbackLayout(c);
+    return L && c.isFile(L.orbitJs) ? { file: L.orbitJs, shim: L.shim, step: 2 } : null;
+  }
+  if (hit) return { file: hit, shim: undefined, step: 1 };
+  const own = c.path.join(sessionFallback(c), 'orbit');
+  return c.exists(own) ? { file: own, shim: undefined, step: 2 } : null;
+}
+
+/** win32: layout(<APPDATA>\npm), or null with no APPDATA (the key matched without case). */
+function fallbackLayout(c) {
+  const key = Object.keys(c.env).find((k) => k.toUpperCase() === 'APPDATA');
+  return key && c.env[key] ? layout(c.path.join(c.env[key], 'npm'), c) : null;
+}
+
+/** §42 U11: the fallback folder a new session looks in after PATH: POSIX ${ORBIT_HOME or <homedir>/.orbit}/npm/bin; win32 <APPDATA>\npm. */
+export function sessionFallback(o = {}) {
+  const c = ctx(o);
+  if (c.win) return fallbackLayout(c)?.binDir ?? '%APPDATA%\\npm';
+  return c.path.join(c.env.ORBIT_HOME || c.path.join(c.homedir(), '.orbit'), 'npm', 'bin');
+}
+
+/**
+ * §42 U11: `orbit --version --check-deps` of an installed orbit (setup.js' probe, moved): POSIX runs `file` (the shim); win32 runs
+ * node + `file` (an orbit.js, W6b), never a .cmd shim. → { version, ok, out (one line, at most 300 characters), last (the output's
+ * last non-empty line) }.
+ */
+export function probeOrbit(file, timeoutMs = 30_000, o = {}) {
+  const c = ctx(o);
+  const opts = { encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] };
+  const r = c.win ? runOrbit(file, ['--version', '--check-deps'], opts, c) : c.run(file, ['--version', '--check-deps'], opts);
+  const version = splitLines((r.stdout ?? '').trim())[0] ?? '';
+  const out = `${(r.stdout ?? '').trim()} ${(r.stderr ?? '').trim()}`.trim().replace(/\s+/g, ' ').slice(0, 300);
+  const last = splitLines(`${r.stdout ?? ''}\n${r.stderr ?? ''}`).map((l) => l.trim()).filter(Boolean).pop() ?? `exit ${r.status ?? r.error?.code}`;
+  return { version, ok: r.status === 0 && /^\d+\.\d+\.\d+/.test(version), out: out || `exit ${r.status ?? r.error?.code}`, last };
+}
+
+// ── §42 U13–U16 (v0.13.6): the Claude app on Windows keeps its own copy of %APPDATA% ──
+
+/** U13: a Claude app package family's folder name (the Store's and Anthropic's installer's). */
+const APP_FAMILY = /^(AnthropicPBC\.)?Claude_[a-z0-9]{13}$/i;
+/** U13: the two known families, used when the Packages folder can't be listed. */
+export const KNOWN_FAMILIES = Object.freeze(['Claude_pzs8sxrjxfjjc', 'AnthropicPBC.Claude_fnn82j28hfe8t']);
+/** An env value whose key is matched without case (win32), or ''. */
+const envAny = (c, name) => { const k = Object.keys(c.env).find((x) => x.toUpperCase() === name); return (k && c.env[k]) || ''; };
+/** U13: <packages>\<family>\LocalCache\Roaming\npm, the app's own copy of %APPDATA%\npm for that family. */
+export const appNpm = (packages, family, o = {}) => ctx(o).path.join(packages, family, 'LocalCache', 'Roaming', 'npm');
+
+/**
+ * U13: the Claude app's package families under <LOCALAPPDATA>\Packages and the CLI copies in them: → { packages, families,
+ * copies: [{ family, npm, version }] }. A family is a folder whose name matches APP_FAMILY (the two known names when the listing
+ * throws); a copy is a family whose layout(npm).pkgDir is a folder, its version that package.json's (null when it can't be read as
+ * @airportels/orbit-cli at x.y.z). win32 only (elsewhere, or with no LOCALAPPDATA, all empty). Never realpath, never throws.
+ */
+export function appCopies(o = {}) {
+  const none = { packages: null, families: [], copies: [] };
+  try {
+    const c = ctx(o);
+    const local = c.win ? envAny(c, 'LOCALAPPDATA') : '';
+    if (!local) return none;
+    const packages = c.path.join(local, 'Packages');
+    let names;
+    try { names = c.listDir(packages).map(String).filter((n) => APP_FAMILY.test(n)); } catch { names = [...KNOWN_FAMILIES]; }
+    const families = names.filter((n) => c.isDir(c.path.join(packages, n)));
+    const copies = [];
+    for (const family of families) {
+      const npm = appNpm(packages, family, c);
+      const { pkgDir } = layout(npm, c);
+      if (!c.isDir(pkgDir)) continue;
+      let version = null;
+      try {
+        const pkg = JSON.parse(c.readFile(c.path.join(pkgDir, 'package.json')));
+        if (pkg?.name === '@airportels/orbit-cli' && typeof pkg.version === 'string' && /^\d+\.\d+\.\d+$/.test(pkg.version)) version = pkg.version;
+      } catch { /* unreadable: version null */ }
+      copies.push({ family, npm, version });
+    }
+    return { packages, families, copies };
+  } catch {
+    return none;
+  }
+}
+
+/**
+ * U14: which side of the Claude app this process is on. It makes a folder under %APPDATA% (c.mkdtemp) and looks for it: under a
+ * family's LocalCache\Roaming → { side: 'app', family } (the first); else under the real %APPDATA% → { side: 'outside' }; else, and on
+ * any throw, { side: 'unknown' }. Every family is checked, with a copy or not. The folder is removed (its %APPDATA% path) in a finally.
+ */
+export function storeSide(families, o = {}) {
+  const c = ctx(o);
+  let made = null;
+  try {
+    const appData = envAny(c, 'APPDATA');
+    const packages = c.path.join(envAny(c, 'LOCALAPPDATA'), 'Packages');
+    if (!appData) return { side: 'unknown' };
+    made = c.mkdtemp(c.path.join(appData, '.orbit-side-'));
+    const name = c.path.basename(made);
+    for (const family of families) if (c.isDir(c.path.join(packages, family, 'LocalCache', 'Roaming', name))) return { side: 'app', family };
+    return c.isDir(c.path.join(appData, name)) ? { side: 'outside' } : { side: 'unknown' };
+  } catch {
+    return { side: 'unknown' };
+  } finally {
+    if (made) { try { c.rm(made, { recursive: true, force: true }); } catch { /* left behind: harmless */ } }
+  }
+}
+
+/** U14: the side's words, printed whenever there is a Claude package folder. */
+export const sideWords = (s) => (s.side === 'app' ? `Claude app: this ran inside it (${s.family})` : s.side === 'outside' ? 'Claude app: this ran outside it' : "Claude app: can't tell whether this ran inside it");
+
+/** U16: the note for an app copy this run didn't update (version below the one installed, or null). */
+export const appCopyNote = (copy) => (copy.version
+  ? `the Claude app on Windows (from the Microsoft Store or Anthropic's installer) keeps its own copy of the CLI on this PC, Uplink ${copy.version}, in ${copy.npm}, which this command didn't update: if the Claude app still shows Uplink ${copy.version}, quit and reopen it, then run /orbit:orbit-update in its Code tab`
+  : `the Claude app on Windows (from the Microsoft Store or Anthropic's installer) keeps its own copy of the CLI on this PC, of a version that can't be read, in ${copy.npm}, which this command didn't update: if the Claude app still shows an older Uplink, quit and reopen it, then run /orbit:orbit-update in its Code tab`);
 
 /** W6c: what claude's arguments may be when it runs through cmd.exe. */
 export const SAFE_ARG = /^[A-Za-z0-9@._-]+$/;

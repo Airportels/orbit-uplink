@@ -160,14 +160,17 @@ export function winGitCandidates(o = {}) {
 }
 
 /**
- * §39 N9 (amends W17): the launcher's child environment: dirname(execPath) first on PATH (win32: the PATH key matched without
- * case, `;`; POSIX `:`), so setup's `node` and `npm` are the ones this Node came with. Nothing else is added.
+ * §39 N9 (amends W17), §42 U26: the launcher's child environment: dirname(execPath) first on PATH (win32: the PATH key matched
+ * without case, `;`; POSIX `:`), so setup's `node` and `npm` are the ones this Node came with. Nothing else is added but
+ * `ORBIT_SESSION_PATH`, and no option is passed: ORBIT_SESSION_PATH is the PATH value it was given (on win32, under the env's own
+ * key in any case), or '' when there is none, so `verify` and `orbit update` look where the session's hook looks.
  */
 export function nodeFirstEnv(env = process.env, execPath = process.execPath, platform = process.platform) {
   const win = platform === 'win32';
   const dir = (win ? win32 : posix).dirname(execPath);
   const out = { ...env };
   const key = win ? (Object.keys(out).find((k) => k.toUpperCase() === 'PATH') ?? 'Path') : 'PATH';
+  out.ORBIT_SESSION_PATH = out[key] ?? '';
   out[key] = out[key] ? `${dir}${win ? ';' : ':'}${out[key]}` : dir;
   return out;
 }

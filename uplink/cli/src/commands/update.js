@@ -1,18 +1,18 @@
 // orbit update: update Uplink now (§9). The plugin comes from the marketplace named `orbit` (Airportels/orbit-uplink, or a device
-// set up earlier from Airportels/orbit: both carry the same plugin at the same paths, §36.3); the CLI is reinstalled from the
-// marketplace's checkout, as a copy (§35.2, from 0.13.0: installCli packs it and installs the .tgz, never a link), into the place the
-// running `orbit` lives (V69): the person's own folder ($ORBIT_HOME/npm) when it runs from there, else Node's global folder.
-// ORBIT_UPDATE_CMD replaces the whole thing (tests use a stub), and ORBIT_SETUP_NPM_CMD the pack and install pair alone. All the
-// steps share one deadline, UPDATE_BUDGET_MS (60 s), under the 70 s the SessionStart hook gives an update (status.js
-// HOOK_UPDATE_BUDGET_MS), so the hook never kills this in the middle of a step: the two `claude plugin` steps get at most 15 s each,
-// the install gets what is left (at least 25 s) minus 5 s kept for `orbit --version`, and a step with no time left is skipped and
-// says so.
-// §38 (v0.13.2, X9–X11): the version comes from `--to <version>` (status --hook passes the heartbeat's latestVersion), else from a
-// heartbeat this command makes with the seat key; no seat, or Mission Control out of reach, exits 1, and a version that isn't above
-// this CLI's is "up to date" (no fetch, exit 0, never a downgrade). With a marketplace clone (W15 step 4: known_marketplaces.json's
-// installLocation first, then cloneDirs()) it runs as before. With none (a synced plugin, which updates through claude.ai) it skips
-// both `claude plugin` steps, fetches the source copy at that version (source-copy.js, X2's rules) in a step capped at 30 s of the
-// budget, installs the CLI from it and runs the version step; it exits 0 only when all three succeed, then prunes old copies (X4).
+// set up earlier from Airportels/orbit: both carry the same plugin at the same paths, §36.3); the CLI is reinstalled as a copy
+// (§35.2, from 0.13.0: installCli packs it and installs the .tgz, never a link) into the place the running `orbit` lives (V69): the
+// person's own folder ($ORBIT_HOME/npm) when it runs from there, else Node's global folder. ORBIT_UPDATE_CMD replaces the whole thing
+// (tests use a stub), and ORBIT_SETUP_NPM_CMD the pack and install pair alone.
+// §38 (v0.13.2, X9–X11): the version comes from `--to <version>`, else from a heartbeat this command makes with the seat key; no seat,
+// or Mission Control out of reach, exits 1, and a version that isn't above this CLI's is "up to date" (no fetch, exit 0, never a
+// downgrade). With a marketplace clone (W15 step 4: known_marketplaces.json's installLocation first, then cloneDirs()) it runs the two
+// `claude plugin` steps; with none (a synced plugin, which updates through claude.ai) it skips them.
+// §42 U18–U20 (v0.13.6): the clone's uplink/cli is the CLI's source only when its package.json is @airportels/orbit-cli at `to`;
+// otherwise the source copy at `to` is fetched (source-copy.js, X2's rules) and installed. The version step then probes the orbit a
+// new session runs (platform.sessionOrbit, on ORBIT_SESSION_PATH when it is set) with --check-deps, and must answer `to` or newer.
+// It exits 0 only when every step that ran succeeded. Each step has its own cap from one budget, UPDATE_BUDGET_MS (375 s, the
+// caps' sum): 15 s for each `claude plugin` step and for win32's `npm prefix -g`, 120 s for the fetch, up to CLI_STEP_MS (180 s)
+// for npm, and 30 s for the version step. No session start runs it (§42 U7).
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -23,20 +23,25 @@ import { parseArgs } from '../args.js';
 import { seatClient } from '../mc.js';
 import { McError } from '../errors.js';
 import { ensureCopy as fetchCopy, pruneCopies, VERSION_RE } from '../source-copy.js';
-import { ctx as platformCtx, runNpm, runClaude, runOrbit, layout, splitLines } from '../platform.js';
+import { ctx as platformCtx, runNpm, runClaude, probeOrbit, sessionOrbit, splitLines, appCopies, appNpm, storeSide, sideWords, appCopyNote, globalNotWritableWords } from '../platform.js';
+import { cliOnlyFix } from './setup.js'; // a cycle (setup.js imports this file), safe: each side uses the other only inside functions
 
-export const UPDATE_BUDGET_MS = Number(process.env.ORBIT_UPDATE_BUDGET_MS || 60_000);
+/** §42 U20: the budget, the sum of the caps (15 + 15 + 120 + 15 + 180 + 30 s); ORBIT_UPDATE_BUDGET_MS and o.budgetMs are test overrides. */
+export const UPDATE_BUDGET_MS = Number(process.env.ORBIT_UPDATE_BUDGET_MS || 375_000);
 export const PLUGIN_STEP_MS = 15_000;
-export const VERSION_STEP_MS = 5_000;
-/** X9: with no clone, the source copy's fetch is one step, capped at 30 s of the budget. */
-export const FETCH_STEP_MS = 30_000;
+/** §42 U20: the version step's probe (platform.probeOrbit's own 30 s). */
+export const VERSION_STEP_MS = 30_000;
+/** §42 U20: the source copy's fetch, the launcher's FETCH_TIMEOUT_MS (plugin/scripts/fetch-cli.mjs). */
+export const FETCH_STEP_MS = 120_000;
+/** §35.2 step 2, §42 U20: npm's install budget (setup.js re-exports it). */
+export const CLI_STEP_MS = 180_000;
 
 /**
- * Each step's timeout from the time left: a `claude plugin` step ≤ 15 s, npm everything left but the 5 s kept for the
- * version check, the version check ≤ 5 s. ≤ 0 means skip. Pure (test/hardening.test.mjs).
+ * Each step's timeout from the time left: a `claude plugin` step (and win32's `npm prefix -g`) ≤ 15 s, the fetch ≤ 120 s, npm
+ * min(CLI_STEP_MS, what is left but VERSION_STEP_MS), the version step ≤ 30 s. ≤ 0 means skip. Pure (test/hardening.test.mjs).
  */
 export function stepTimeout(step, remainingMs) {
-  if (step === 'npm') return Math.max(0, remainingMs - VERSION_STEP_MS);
+  if (step === 'npm') return Math.max(0, Math.min(CLI_STEP_MS, remainingMs - VERSION_STEP_MS));
   if (step === 'version') return Math.max(0, Math.min(VERSION_STEP_MS, remainingMs));
   if (step === 'fetch') return Math.max(0, Math.min(FETCH_STEP_MS, remainingMs));
   return Math.max(0, Math.min(PLUGIN_STEP_MS, remainingMs));
@@ -203,6 +208,10 @@ export async function run(argv = [], o = {}) {
   const deadline = Date.now() + (o.budgetMs ?? UPDATE_BUDGET_MS);
   const left = () => deadline - Date.now();
   const c = platformCtx(o);
+  // §42 U17: on win32, the Claude app's own copies and which side this runs on, once, at the start (only with a package folder)
+  const app = appCopies(c);
+  const side = app.families.length ? storeSide(app.families, c) : null;
+  const Fnpm = side?.side === 'app' ? appNpm(app.packages, side.family, c) : null;
   const clone = cloneCli(mp);
   let mu = { ok: true }, pu = { ok: true }, fetched = null;
   if (clone) { // as before 0.13.2
@@ -210,13 +219,19 @@ export async function run(argv = [], o = {}) {
     steps.push(`marketplace ${mp}: ${mu.ok ? 'updated' : `failed (${why(mu)})`}`);
     pu = c.win ? claude(['plugin', 'update', plugin], stepTimeout('plugin', left()), c) : sh('claude', ['plugin', 'update', plugin], stepTimeout('plugin', left()));
     steps.push(`plugin ${plugin}: ${pu.ok ? 'updated (restart the session to load it)' : `failed (${why(pu)})`}`);
-  } else { // X9: a synced plugin (no clone) updates through claude.ai; the CLI comes from the source copy at `to`
+  } else { // X9: a synced plugin (no clone) updates through claude.ai
     steps.push(`plugin ${plugin}: no marketplace clone on this device (a plugin added in the Claude app updates through claude.ai)`);
+  }
+  // §42 U18: the clone is the CLI's source only at `to`; otherwise (and with no clone) the source copy at `to`
+  const held = clone ? cloneVersion(clone) : null;
+  const useClone = clone !== null && held === to;
+  if (!useClone) {
+    if (clone) steps.push(`clone ${clone}: holds ${held ?? 'no readable version'}, not ${to}, so the CLI comes from the copy of ${to}`);
     const ft = stepTimeout('fetch', left());
     fetched = ft < 1000 ? { ok: false, code: 'skipped', message: 'skipped: no time left in the update budget' } : (o.ensureCopy ?? fetchCopy)(to, { timeoutMs: ft }, o);
     steps.push(`copy ${to}: ${fetched.ok ? `${fetched.fetched ? 'fetched' : 'already there'} (${fetched.dir})` : `failed (${splitLines(fetched.message ?? '').pop() || fetched.code})`}`);
   }
-  const cliDir = clone ?? (fetched?.ok ? join(fetched.dir, 'uplink', 'cli') : null);
+  const cliDir = useClone ? clone : (fetched?.ok ? join(fetched.dir, 'uplink', 'cli') : null);
   // V69: where the running orbit lives: the person's own folder when it runs from there, else Node's global folder (no --prefix).
   // W10, W24: on win32 always npm's global folder, never --prefix; `npm prefix -g` says where it is, once, before the install.
   const prefix = !c.win && runsFromOwnFolder() ? ownPrefix() : undefined;
@@ -233,35 +248,57 @@ export async function run(argv = [], o = {}) {
     }
   }
   let installed = false;
-  if (cliDir) {
+  const appDataKey = Object.keys(c.env).find((k) => k.toUpperCase() === 'APPDATA');
+  const appDataNpm = c.win && appDataKey && c.env[appDataKey] ? c.path.join(c.env[appDataKey], 'npm') : null;
+  const intoApp = !!(Fnpm && globalPrefix && appDataNpm && globalPrefix.toLowerCase() === appDataNpm.toLowerCase()); // U17
+  let mkdirError = null;
+  const made = (dir) => { try { c.mkdir(dir); return true; } catch (e) { mkdirError = e.code ?? e.message; return false; } };
+  if (cliDir && Fnpm && !globalPrefix) { // U17: inside the app, an install with no prefix would write the real %APPDATA%\npm
+    steps.push(`cli from ${cliDir}: not installed: npm prefix -g failed (${prefixFailed}), and inside the Claude app an install without it would write the real %APPDATA%\\npm. Fix: run /orbit:orbit-update in Claude Code`);
+  } else if (cliDir && intoApp && !c.isDir(Fnpm) && !made(Fnpm)) { // U15: the app's own folder can't be made: no install, the steps go on
+    // W11's words for that folder, with --cli-only's ending: /orbit:orbit-update would fail at the same mkdir
+    steps.push(`cli from ${cliDir}: not installed: the Claude app's own copy of %APPDATA%\\npm, ${Fnpm}, couldn't be made (${mkdirError}). Fix: ${cliOnlyFix(globalNotWritableWords(Fnpm))}`);
+  } else if (cliDir) {
     const budget = stepTimeout('npm', left());
-    const ni = budget < 1000 ? { ok: false, out: 'skipped: no time left in the update budget' } : installCli(cliDir, budget, { prefix }, o); // a copy, from 0.13.0 (§35.2)
+    const ni = budget < 1000 ? { ok: false, out: 'skipped: no time left in the update budget' } : installCli(cliDir, budget, { prefix: intoApp ? Fnpm : prefix }, o); // a copy, from 0.13.0 (§35.2)
     installed = ni.ok;
-    const where = prefix ?? globalPrefix;
+    const where = intoApp ? `${Fnpm}, the Claude app's own copy of %APPDATA%\\npm` : prefix ?? globalPrefix;
     steps.push(`cli from ${cliDir}: ${ni.ok ? `installed (a copy)${where ? ` in ${where}` : ''}` : `failed (${splitLines(ni.out).pop()})`}`);
-  } else { // X10: the fetch didn't finish; the next session's hook tries again
-    steps.push(`cli: not installed (no copy of ${to}); the next session tries again, or run /orbit:orbit-setup`);
+  } else { // the fetch didn't finish; no session start installs any more (§42 U7, U19)
+    steps.push(`cli: not installed (no copy of ${to}). Fix: check the network and run /orbit:orbit-update in Claude Code`);
   }
+  // §42 U19: the orbit a new session runs (ORBIT_SESSION_PATH when set, else PATH; then the fallback folder), with --check-deps
   let versionOk = false;
-  if (c.win) { // W6b: that folder's orbit.js, with Node, never through its shim
-    if (!globalPrefix) steps.push(`orbit --version now: unknown, npm prefix -g failed (${prefixFailed}) (was ${UPLINK_VERSION})`);
+  if (c.win && !globalPrefix) steps.push(`orbit --version now: unknown, npm prefix -g failed (${prefixFailed}) (was ${UPLINK_VERSION})`);
+  else {
+    const s = sessionOrbit(c);
+    const vt = stepTimeout('version', left());
+    if (!s) steps.push('orbit --version now: none, no orbit where a new session looks');
     else {
-      const vt = stepTimeout('version', left());
-      const vr = vt < 1000 ? { status: null } : runOrbit(layout(globalPrefix, c).orbitJs, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: vt }, c);
-      const v = vr.status === 0 ? splitLines((vr.stdout ?? '').trim())[0] : '';
-      versionOk = !!v;
-      steps.push(`orbit --version now: ${v || `(was ${UPLINK_VERSION})`}`);
+      const p = vt < 1000 ? { ok: false, version: '', last: 'skipped: no time left in the update budget' } : probeOrbit(s.file, vt, c);
+      versionOk = p.ok && compareVersions(p.version, to) >= 0;
+      steps.push(versionOk ? `orbit --version now: ${p.version}` : `orbit --version now: ${p.ok ? p.version : 'none'}, not ${to} (${s.file}${p.ok ? '' : `: ${p.last}`})`);
     }
-  } else {
-    // the person's own folder may not be on this process's PATH (the hook finds it by its full path): ask that copy by its full path
-    const vr = sh(prefix ? join(prefix, 'bin', 'orbit') : 'orbit', ['--version'], stepTimeout('version', left()));
-    versionOk = vr.ok;
-    steps.push(`orbit --version now: ${vr.ok ? vr.out : `(was ${UPLINK_VERSION})`}`);
+  }
+  // §42 U17, U14, U16: the side, then (from outside or an unknown side only) a note for each app copy below `to` or unreadable
+  if (side) {
+    steps.push(sideWords(side));
+    if (side.side !== 'app') for (const x of app.copies) if (!x.version || compareVersions(x.version, to) < 0) steps.push(`Note: ${appCopyNote(x)}`);
   }
   console.log(steps.join('\n'));
-  if (clone) return mu.ok && pu.ok ? 0 : 1;
-  // X9: with no clone, 0 only when the fetch, the install and the version step all succeeded; then X4's pruning (never the exit code)
-  const ok = !!fetched?.ok && installed && versionOk;
-  if (ok) (o.pruneCopies ?? pruneCopies)(to, o);
+  // §42 U19: 0 only when every step that ran succeeded (the plugin steps, the fetch, the install) and the version step passed; then
+  // X4's pruning after a fetched copy (never the exit code)
+  const ok = mu.ok && pu.ok && (useClone || !!fetched?.ok) && installed && versionOk;
+  if (ok && fetched?.ok) (o.pruneCopies ?? pruneCopies)(to, o);
   return ok ? 0 : 1;
+}
+
+/** §42 U18: the version in a clone's uplink/cli/package.json when its name is @airportels/orbit-cli, else null. */
+function cloneVersion(cliDir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(cliDir, 'package.json'), 'utf8'));
+    return pkg?.name === '@airportels/orbit-cli' && typeof pkg.version === 'string' ? pkg.version : null;
+  } catch {
+    return null;
+  }
 }

@@ -5,10 +5,11 @@
 // nothing when imported. The plugin root comes from a script's own file (fileURLToPath(new URL('..', import.meta.url))), never
 // from CLAUDE_PLUGIN_ROOT, which commands run through the Bash tool, and a terminal, don't have.
 //
-// Every function takes an optional last argument `o` = { platform, env, exists, isFile, readFile, path, homedir, root }, so a test
-// can be Windows on macOS or Linux. The defaults are process.platform, process.env, a stat-based check (`exists`: on POSIX also
-// X_OK, a program; `isFile`: any file), fs.readFileSync, path.win32 or path.posix by platform, os.homedir() and this plugin's root.
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+// Every function takes an optional last argument `o` = { platform, env, exists, isFile, readFile, realpath, path, homedir, root }, so a
+// test can be Windows on macOS or Linux. The defaults are process.platform, process.env, a stat-based check (`exists`: on POSIX also
+// X_OK, a program; `isFile`: any file), fs.readFileSync, fs.realpathSync (§42 U1: only a POSIX { bin } is resolved), path.win32 or
+// path.posix by platform, os.homedir() and this plugin's root.
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,7 @@ export function ctx(o = {}) {
     exists: o.exists ?? (win ? fileAt : executableAt),
     isFile: o.isFile ?? o.exists ?? fileAt,
     readFile: o.readFile ?? ((p) => readFileSync(p, 'utf8')),
+    realpath: o.realpath ?? realpathSync,
     path: o.path ?? (win ? win32 : posix),
     homedir: o.homedir ?? osHomedir,
     root: o.root,
@@ -133,6 +135,68 @@ export function pluginVersion(o = {}) {
     return null;
   }
 }
+
+/** §42 U1: the version compare the plugin carries, a copy of the CLI's version.js compareVersions (W15a: the plugin can't import
+ *  the CLI). "x.y.z[-pre]" → -1, 0, 1; a pre-release ranks below its release. */
+export function cmpVersions(a, b) {
+  const pa = String(a).split('-'), pb = String(b).split('-');
+  const na = pa[0].split('.').map((n) => parseInt(n, 10) || 0);
+  const nb = pb[0].split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((na[i] ?? 0) !== (nb[i] ?? 0)) return (na[i] ?? 0) < (nb[i] ?? 0) ? -1 : 1;
+  }
+  if (pa[1] && !pb[1]) return -1;
+  if (!pa[1] && pb[1]) return 1;
+  return 0;
+}
+
+/** §42 U1: the found CLI's orbit.js. { js } as it is; a POSIX { bin } (W15 steps 1–2) through o.realpath, which must end in
+ *  <sep>bin<sep>orbit.js; on win32 nothing is resolved (findCli gives only { js } there). → the path, or null. */
+function orbitJsOf(found, c) {
+  if (found?.js) return found.js;
+  if (!found?.bin || c.win) return null;
+  const real = c.realpath(found.bin);
+  return typeof real === 'string' && real.endsWith(`${c.path.sep}bin${c.path.sep}orbit.js`) ? real : null;
+}
+
+/** §42 U1: the CLI package the found orbit.js belongs to, two folders above it: { dir, version } when its package.json is
+ *  @airportels/orbit-cli at an x.y.z version, else null. Throws on a read it can't make (the callers catch). */
+function cliPackage(found, c) {
+  const js = orbitJsOf(found, c);
+  if (!js) return null;
+  const dir = c.path.dirname(c.path.dirname(js));
+  const pkg = JSON.parse(c.readFile(c.path.join(dir, 'package.json')));
+  return pkg?.name === '@airportels/orbit-cli' && typeof pkg.version === 'string' && VERSION_RE.test(pkg.version) ? { dir, version: pkg.version } : null;
+}
+
+/** §42 U1: C, the found CLI's version (`findCli`'s { js } or { bin }), read from its package.json; null when it can't be read or
+ *  isn't @airportels/orbit-cli at x.y.z. Never throws. */
+export function cliVersionOf(found, o = {}) {
+  try { return cliPackage(found, ctx(o))?.version ?? null; } catch { return null; }
+}
+
+/** §42 U24: an npm-layout copy (its package folder ends in node_modules/@airportels/orbit-cli) whose own
+ *  node_modules/firebase/package.json isn't a file: an install cut off after its package.json was written. A clone, the sibling
+ *  ../cli and the source copy are never incomplete; C unknown is never incomplete. Reads files only; false on any error. */
+export function cliIncomplete(found, o = {}) {
+  try {
+    const c = ctx(o);
+    const pkg = cliPackage(found, c);
+    if (!pkg) return false;
+    const s = c.path.sep;
+    if (!pkg.dir.endsWith(`${s}node_modules${s}@airportels${s}orbit-cli`)) return false;
+    return !c.isFile(c.path.join(pkg.dir, 'node_modules', 'firebase', 'package.json'));
+  } catch {
+    return false;
+  }
+}
+
+/** §42 U5: the hook's line when the CLI (C) is older than its plugin (P). */
+export const olderLine = (C, P) => `Update: this device's Orbit CLI is Uplink ${C}, older than its Orbit plugin (${P}), so commands added after ${C} answer "unknown command". Fix: run /orbit:orbit-update in Claude Code where you saw this (in the Claude app, its Code tab), then start a new session. Not \`orbit update\` or \`orbit setup\`: they run the older CLI.`;
+/** §42 U23: the hook's line when the CLI (C) is newer than its plugin (P). Nothing installs. */
+export const newerLine = (C, P) => `Update: this device's Orbit CLI is Uplink ${C}, newer than its Orbit plugin (${P}). The plugin catches up by itself: in the Claude app, quit and reopen it; with a plugin installed from a terminal, run \`claude plugin update orbit@orbit\`. Then start a new session.`;
+/** §42 U24: the hook's line when the CLI's copy is incomplete. */
+export const incompleteLine = (C) => `Update: this device's Orbit CLI (Uplink ${C}) is incomplete: its firebase modules are missing. Fix: run /orbit:orbit-update in Claude Code where you saw this (in the Claude app, its Code tab), then start a new session.`;
 
 /** X7 step 5: the source copy's CLI at `version`, `<ORBIT_HOME or ~/.orbit>/src/<version>/uplink/cli/bin/orbit.js` (as fetch-cli.mjs's copyOrbitJs). */
 export function copyCliJs(version, o = {}) {
