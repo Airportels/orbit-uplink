@@ -60,7 +60,9 @@ export function orbitersLine(rows) {
   return `Your Orbiters: ${shown.join(' · ')}${rows.length > 5 ? ` · +${rows.length - 5} more (orbit orbiters)` : ''}`;
 }
 
-export async function collectStatus({ timeoutMs = 1500, hook = false } = {}) {
+// §52.7: `session: false` sends the calls without `session` (orbit session start --hook: its start call must reach a new Claude session
+// first, or a /clear's identity can't move to it); `sessionLines` go in the block before the rules.
+export async function collectStatus({ timeoutMs = 1500, hook = false, session } = {}) {
   const seat = readSeat();
   const person = readPerson();
   const out = {
@@ -86,11 +88,11 @@ export async function collectStatus({ timeoutMs = 1500, hook = false } = {}) {
   }
   const [hb, mine, reports, done, sending, waiting, held] = await Promise.allSettled([
     mc.call('heartbeat', { uplinkVersion: UPLINK_VERSION, state: 'idle' }),
-    mc.call('listTasks', { assignedTo: 'me', states: PENDING_MINE }),
-    mc.call('listTasks', { createdBy: 'me', states: PENDING_REPORTS }),
+    mc.call('listTasks', { assignedTo: 'me', states: PENDING_MINE }, { session }),
+    mc.call('listTasks', { createdBy: 'me', states: PENDING_REPORTS }, { session }),
     seat.stationId ? null : completeSeat(seat, { timeoutMs }), // enrolled while whoami was down: fill the station in now
-    mc.call('listTasks', { createdBy: 'me', states: SENDING }), // §14.3: an interrupted orbit send leaves a task `sending`
-    mc.call('listTasks', { createdBy: 'me', states: WAITING }),
+    mc.call('listTasks', { createdBy: 'me', states: SENDING }, { session }), // §14.3: an interrupted orbit send leaves a task `sending`
+    mc.call('listTasks', { createdBy: 'me', states: WAITING }, { session }),
     heldOrbiters({ seat, person, timeoutMs }), // §41 G7: beside the seat calls, so it adds no time
   ]);
   out.orbiters = held.status === 'fulfilled' ? held.value : null;
@@ -123,7 +125,7 @@ export async function collectStatus({ timeoutMs = 1500, hook = false } = {}) {
   return out;
 }
 
-export function formatBlock(s, { hook = false } = {}) {
+export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
   const lines = [];
   if (!s.seat) { // §35.3: the fix is setup, in Claude Code (the hook) or in a terminal
     lines.push(`Orbit: this device has no seat yet (Uplink ${s.uplinkVersion}). Fix: ${hook ? "run /orbit:orbit-setup in Claude Code (the desktop app's Code tab, or a terminal)" : 'run `orbit setup` (or /orbit:orbit-setup in Claude Code)'}.`); // §38 X12: the hook form
@@ -155,6 +157,7 @@ export function formatBlock(s, { hook = false } = {}) {
       break;
   }
   if (s.errors.length && (s.heartbeat || s.update.kind === 'stop')) lines.push(`Note: ${s.errors[0]}`);
+  lines.push(...sessionLines); // §52.7: the start block's session line and what follows it
   if (hook) lines.push(...RULES_STUB);
   return lines.join('\n');
 }

@@ -4,14 +4,17 @@
 // adds a Note `answer: <label or text>` to the item's task (re-readying it when it was blocked and the task is mine) and rings the
 // assignee; this prints what was sent and that ring. The answer is the person's own: a ground session runs this only when its person
 // says so (the plugin's guidance).
+// §52.5 (v0.15.0): an item on a task another identity of this device owns is conflict 2: its question and the two commands
+// (--as-owner, --take-over), exit 3 (src/session.js).
 import { parseArgs } from '../args.js';
 import { requirePerson } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient } from '../mc.js';
 import { stationFor } from './seat.js';
 import { answerBody, findOpenItem, withItemHints } from '../items.js';
+import { ownerFlags, onConflict } from '../session.js';
 
-const USAGE = 'orbit answer <itemId> [<optionId | "text">] [--option <id> | --text "<text>"] [--station s] [--json]';
+const USAGE = 'orbit answer <itemId> [<optionId | "text">] [--option <id> | --text "<text>"] [--station s] [--as-owner | --take-over] [--json]';
 const usage = (m) => Object.assign(new Error(`${m}\nusage: ${USAGE}`), { exitCode: 2 });
 
 /** One line about the ring answerItem reports (§5's shape), or about there being none. */
@@ -22,7 +25,8 @@ export function ringLine(item, ring) {
 }
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json'] });
+  const args = parseArgs(argv, { booleans: ['json', 'as-owner', 'take-over'] });
+  const flags = ownerFlags(args);
   const [itemId, positional, ...extra] = args._;
   if (!itemId) throw usage('missing <itemId>');
   if (extra.length) throw usage(`one answer only (quote a text answer): got ${[positional, ...extra].map((x) => JSON.stringify(x)).join(' ')}`);
@@ -41,7 +45,13 @@ export async function run(argv) {
   try { item = await findOpenItem(mc, stationId, itemId); } catch (e) { throw withItemHints(e); }
   const body = answerBody(item, answer, force); // exit 2 for an answer this item cannot take; MC decides the rest
   let r;
-  try { r = await mc.call('answerItem', { itemId, ...body, ...(args.station && args.station !== true && { stationId }) }); } catch (e) { throw withItemHints(e); }
+  try {
+    r = await mc.call('answerItem', { itemId, ...body, ...flags, ...(args.station && args.station !== true && { stationId }) });
+  } catch (e) {
+    const code = onConflict(e, 'answer', argv, { json: args.json });
+    if (code !== null) return code;
+    throw withItemHints(e);
+  }
   if (args.json) { console.log(JSON.stringify(r, null, 2)); return 0; }
   const it = r.item ?? {};
   const optLabel = body.optionId !== undefined ? (it.options ?? []).find((o) => o.id === body.optionId)?.label ?? body.optionId : undefined;

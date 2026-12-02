@@ -4,7 +4,11 @@
 // Without a sign-in (orbit login) the tasks still show and the items line says why they could not be read. `--json` prints
 // { items, handles, more?, tasks } (`items` null and `itemsError` when they could not be read); `tasks` is what `--json` printed
 // before §20 (an array).
+// §52.7 (v0.15.0): this Claude session's identity's own items and tasks first, then the device's others, each marked [<name>]
+// (`[default]` for the default's, when this session runs as a named one). With no named identity in play (one default, or Mission
+// Control 0.14.0: no ownerSession), the order and the lines are as before.
 import { parseArgs } from '../args.js';
+import { readBinding, claudeSessionId } from '../session.js';
 import { requireSeat, readPerson } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
@@ -48,13 +52,36 @@ export async function fetchItems(args, { fyi = false, limit = 50 } = {}) {
   }
 }
 
-export function formatInbox(items, seat) {
+/**
+ * §52.7: who this session runs as (its cache, written by the calls just made), and each task's and item's owner when it isn't that.
+ * → { tasks, items, taskMark(t), itemMark(it) }: own first, then the others, each group in its order; a mark is '' or '[<name>] '.
+ */
+export function bySession(tasks, items, seat, me = readBinding(claudeSessionId())) {
+  const defaultId = `gs-${seat.seatId}`;
+  const myId = me?.id ?? defaultId;
+  const ownerById = new Map();
+  for (const { task: t } of tasks) {
+    if (t.createdBy?.seatId !== seat.seatId) continue; // a task of another seat's: not one of this device's identities
+    const o = t.ownerSession && typeof t.ownerSession.id === 'string' ? t.ownerSession : { id: defaultId, name: null };
+    ownerById.set(t.id, o);
+  }
+  const markOf = (taskId) => {
+    const o = taskId ? ownerById.get(taskId) : null;
+    return o && o.id !== myId ? `[${o.id === defaultId ? 'default' : (o.name ?? o.id)}] ` : '';
+  };
+  const taskMark = (t) => markOf(t.id);
+  const itemMark = (it) => markOf(it.taskId);
+  const ownFirst = (xs, mark) => [...xs.filter((x) => !mark(x)), ...xs.filter((x) => mark(x))];
+  return { tasks: ownFirst(tasks, (i) => taskMark(i.task)), items: items ? ownFirst(items, itemMark) : items, taskMark, itemMark };
+}
+
+export function formatInbox(items, seat, { mark = () => '' } = {}) {
   if (!items.length) return `inbox empty for ${seat.seatId} (no open tasks created by or assigned to me)`;
   const lines = [];
   for (const { task: t, latestReport: r, notes, side } of items) {
     const who = side === 'created' ? `→ ${t.assignedSeatId}` : `← ${t.createdBy?.seatId ?? '?'}`;
     const what = t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
-    lines.push(`${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
+    lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
     if (t.state === 'waiting') lines.push(`        waiting on ${t.after?.taskId ?? '?'}; it starts when that task delivers${t.after?.auto ? ' (stacked by Mission Control: the same folders)' : ''}`);
     else if (t.state === 'sending') lines.push(`        in.bundle not confirmed (an interrupted send): orbit send --resume ${t.id}${t.kind === 'ownrepo' ? ' --repo <path>' : ''}`);
     else if (r) {
@@ -72,10 +99,13 @@ export async function run(argv) {
   const seat = requireSeat();
   const itemsLimit = num(args['items-limit'], 50);
   if (!Number.isInteger(itemsLimit) || itemsLimit < 1 || itemsLimit > 100) throw Object.assign(new Error('--items-limit must be an integer from 1 to 100'), { exitCode: 2 });
-  const [tasks, items] = await Promise.all([
+  const [fetched, items] = await Promise.all([
     fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all) }),
     fetchItems(args, { fyi: Boolean(args.fyi), limit: itemsLimit }),
   ]);
+  const order = bySession(fetched, items.items, seat); // §52.7
+  const tasks = order.tasks;
+  if (items.items) items.items = order.items;
   if (args.json) {
     console.log(JSON.stringify({
       items: items.items,
@@ -85,9 +115,9 @@ export async function run(argv) {
     return 0;
   }
   const out = items.items
-    ? formatItems(items.items, { more: items.more, fyi: Boolean(args.fyi) })
+    ? formatItems(items.items, { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`];
-  out.push('', 'tasks:', formatInbox(tasks, seat));
+  out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t) }));
   console.log(out.join('\n'));
   return 0;
 }

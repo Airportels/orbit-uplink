@@ -10,11 +10,33 @@
 // firebase: U24's), newer (C > P: U23's), raw (anything else: the child's output byte for byte). In line mode stdout is read line by
 // line and the mode's one line goes in (U4); stderr stays raw. The hook installs nothing and fetches nothing (U6). Streamed, not
 // buffered: the child's stdout and stderr both go to this hook's stdout as they arrive (as `2>&1` did).
+// §52.7 (v0.15.0): with a CLI of 0.15.0 or newer the child is `orbit session start --hook`. It gets this hook's stdin (Claude Code's
+// JSON: session_id, source, cwd, model) and ORBIT_CLAUDE_PID with ORBIT_CLAUDE_START, the Claude Code process the hook runs under and
+// its start time (tab.mjs; neither when the walk can't tell), by which it
+// keeps the tab's last Claude session id for a /clear or a fork. An older CLI (the plugin and the CLI update separately) keeps
+// `status --hook --no-update`, its stdin ignored as before. The modes and "never fails the session" hold for both.
 import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { cliIncomplete, cliVersionOf, cmpVersions, findCli, incompleteLine, newerLine, NO_CLI_LINE, olderLine, pluginVersion, printedNothingLine } from './find-cli.mjs';
+import { claudeProcessId } from './tab.mjs';
+
+/** §52.7: the CLI version that has `orbit session start --hook`. */
+export const SESSION_START_MIN = '0.15.0';
+/** Claude Code's hook JSON on stdin (none on a terminal), read whole: it writes it and closes. A cap and a deadline, never a hang. */
+function readStdin(ms = 1000) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) return resolve(Buffer.alloc(0));
+    const chunks = [];
+    let size = 0;
+    const done = () => { clearTimeout(t); process.stdin.removeAllListeners(); process.stdin.pause(); resolve(Buffer.concat(chunks)); };
+    const t = setTimeout(done, ms);
+    process.stdin.on('data', (c) => { size += c.length; if (size <= 1_000_000) chunks.push(c); });
+    process.stdin.on('end', done);
+    process.stdin.on('error', done);
+  });
+}
 
 process.on('uncaughtException', () => process.exit(0)); // never fails the session
 process.stdout.on('error', () => {}); // a reader that went away is not a failure
@@ -89,7 +111,14 @@ if (!found.js && !found.bin) {
   process.exitCode = 0;
 } else {
   const picked = pickMode();
-  const [cmd, args] = found.js ? [process.execPath, [found.js, 'status', '--hook', '--no-update']] : [found.bin, ['status', '--hook', '--no-update']];
+  let C = null;
+  try { C = cliVersionOf(found); } catch {}
+  const session = Boolean(C) && cmpVersions(C, SESSION_START_MIN) >= 0; // §52.7: an unknown version keeps today's command
+  const sub = session ? ['session', 'start', '--hook'] : ['status', '--hook', '--no-update'];
+  const [cmd, args] = found.js ? [process.execPath, [found.js, ...sub]] : [found.bin, sub];
+  const input = session ? await readStdin() : null;
+  let tab = null;
+  if (session) { try { tab = claudeProcessId(); } catch {} }
   let printed = false;
   let done = false;
   const finish = (rc) => {
@@ -100,10 +129,11 @@ if (!found.js && !found.bin) {
   };
   let child;
   try {
-    child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    child = spawn(cmd, args, { stdio: [session ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true, ...(session && { env: { ...process.env, ...(tab && { ORBIT_CLAUDE_PID: String(tab.pid), ORBIT_CLAUDE_START: String(tab.start) }) } }) }); // V180: both, or neither
   } catch {
     finish('?');
   }
+  if (child && session) { child.stdin.on('error', () => {}); child.stdin.end(input); } // §52.7: the hook's JSON, as it came
   if (child) {
     const lines = picked.mode === 'raw' ? null : lineMode(picked);
     const out = (chunk) => { if (chunk.length) printed = true; process.stdout.write(chunk); };

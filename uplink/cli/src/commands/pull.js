@@ -5,6 +5,8 @@
 // afterwards. Uplink never pushes to the user's origin and holds no factory URL. The mode comes from the task, except that a
 // task recorded `full` whose bundle carries a snapshot history (a resumed send switched modes; Mission Control keeps `full`) is
 // pulled as a snapshot, and says so.
+// §52.5 (v0.15.0): a task another identity of this device owns is conflict 2: its question and the two commands (--as-owner,
+// --take-over), exit 3 (src/session.js).
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -14,6 +16,7 @@ import { OrbitError, McError } from '../errors.js';
 import { pullFullFromBundle, pullSnapshotFromBundle, pullSubjectFromBundle, bundleIsForeign, tmpDir } from '../factory.js';
 import { getBundle } from '../bundle.js';
 import { isGitRepo, repoRoot } from '../git.js';
+import { ownerFlags, onConflict } from '../session.js';
 
 function hinted(e, taskId) {
   if (e instanceof McError) {
@@ -23,10 +26,21 @@ function hinted(e, taskId) {
   return e;
 }
 
+/**
+ * getResultDownload with conflict 2's flags (§52.5), then the GET. A re-mint after a refused GET sends no flags: the first call already
+ * settled the owner (as the owner, or taken over), so a second never asks again. `get` is the tests' stand-in for getBundle.
+ */
+export async function downloadOut({ mc, taskId, flags = {}, file, get = getBundle }) {
+  const dl = await mc.call('getResultDownload', { taskId, ...flags });
+  const got = await get(dl.download, file, { remint: async () => (await mc.call('getResultDownload', { taskId })).download });
+  return { dl, got };
+}
+
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json'] });
+  const args = parseArgs(argv, { booleans: ['json', 'as-owner', 'take-over'] });
   const taskId = args._[0];
-  if (!taskId) throw new OrbitError('usage: orbit pull <taskId> [--repo <path>] [--out <dir>]', { exitCode: 2 });
+  if (!taskId) throw new OrbitError('usage: orbit pull <taskId> [--repo <path>] [--out <dir>] [--as-owner | --take-over]', { exitCode: 2 });
+  const flags = ownerFlags(args);
   const seat = requireSeat();
   const mc = seatClient(seat);
   const { task, reports } = await mc.call('getTask', { taskId });
@@ -41,9 +55,14 @@ export async function run(argv) {
   const dir = tmpDir(`pull-${taskId}`);
   const file = join(dir, `${taskId}-out.bundle`);
   try {
-    let dl;
-    try { dl = await mc.call('getResultDownload', { taskId }); } catch (e) { throw hinted(e, taskId); }
-    const got = await getBundle(dl.download, file, { remint: async () => (await mc.call('getResultDownload', { taskId })).download });
+    let got;
+    try {
+      ({ got } = await downloadOut({ mc, taskId, flags, file }));
+    } catch (e) {
+      const code = onConflict(e, 'pull', argv, { json: args.json });
+      if (code !== null) return code;
+      throw hinted(e, taskId);
+    }
     say(`out.bundle: ${got.bytes} bytes (refs/heads/work = ${task.workBranch})`);
     let out;
     if (task.kind === 'ownrepo') {

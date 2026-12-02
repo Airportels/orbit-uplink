@@ -114,7 +114,7 @@ function print(result, args) {
     console.log(`baseBranch: ${result.baseBranch}`);
     console.log(`line: ${result.line}`);
   }
-  for (const l of stackLines(result.task)) console.log(l);
+  for (const l of stackLines(result.task, result.waitsOn)) console.log(l);
   console.log(`taskId: ${result.taskId}`);
   console.log(`workBranch: ${result.workBranch}`);
   if (result.ring) console.log(result.ring.ok ? `ring: ok (${result.ring.target}${result.ring.mode ? `, ${result.ring.mode}` : ''})` : `ring: failed (${result.ring.error}); the orbiter will see the task on its next poll`);
@@ -228,16 +228,21 @@ function stacking(args, hasSubject) {
   return out;
 }
 
-/** The lines a send prints about its stacking: waiting, auto-stacked, or blocked at once. */
-function stackLines(task) {
+/**
+ * The lines a send prints about its stacking: waiting, auto-stacked, or blocked at once. §52.5 (v0.15.0): a send stacked after a
+ * task another identity owns never asks; createTask's waitsOn names that owner, and the line names a named one.
+ */
+export function stackLines(task, waitsOn = null) {
   const lines = [];
-  if (task?.state === 'waiting' && task.after?.taskId) {
-    lines.push(`waiting on ${task.after.taskId}; it starts when that task delivers`);
+  const on = task?.after?.taskId;
+  const whose = on && waitsOn?.taskId === on && waitsOn.ownerSession?.name ? `, ${waitsOn.ownerSession.name}'s task` : '';
+  if (task?.state === 'waiting' && on) {
+    lines.push(`waiting on ${on}${whose}; it starts when that task delivers`);
     if (task.after.auto) lines.push(`(stacked by Mission Control: it writes the same folders as your busy ${task.after.taskId}; --touches can let tasks run side by side)`);
   } else if (task?.state === 'blocked') {
     lines.push('blocked: the task it was to wait for was cancelled (see orbit inbox); re-ready it to start from your own sent code, or cancel it');
   } else if (task?.after?.taskId) {
-    lines.push(`stacked after ${task.after.taskId} (delivered): the orbiter starts from its work`);
+    lines.push(`stacked after ${on} (delivered${whose}): the orbiter starts from its work`);
   }
   return lines;
 }
@@ -373,7 +378,7 @@ export async function run(argv) {
       e.hint = `${e.hint ? `${e.hint}. ` : ''}Task ${taskId} is still "sending": run orbit send --resume ${taskId}${root ? ` --repo ${root}` : ''} to upload again`;
       throw e;
     }
-    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), task: conf.task };
+    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), task: conf.task };
     print(result, args);
     return 0;
   } finally {

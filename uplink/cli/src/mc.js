@@ -1,8 +1,16 @@
 // The Mission Control HTTP client (CONTRACT §5): POST {base}/{function} with JSON, JSON back, errors as { error: { code, message } }.
 // Seat calls carry `Authorization: Bearer <seatKey>`; person calls carry a Firebase ID token. The base URL comes from
 // ORBIT_MC_URL, else config.json's mcUrl. Nothing here logs a header.
+// §52.3, §52.7 (Uplink 0.15.0): every call in §52.3's list sends `session` (src/session.js), and each answer's `session` rewrites the
+// cache. A cached id Mission Control doesn't know (404 with the resolver's body) drops the cache and the call is sent once more as
+// the default. V179 (t-0466): when that retry gets the resolver's 404 too, the Claude session's record names another of the person's
+// seats (a re-enrolled device, a resumed session): the call goes once more as a plain terminal (claudeSessionId null), the cache is
+// marked so later calls go plain at once, and §52.7's line is printed once; groundSession's ops get it as their error instead. At
+// most three calls, never a loop. listTasks answers { tasks, session } with `session` and a bare array without (t-0416's pin): the
+// callers always get the array.
 import { McError, OrbitError } from './errors.js';
-import { readConfig } from './store.js';
+import { readConfig, readSeat } from './store.js';
+import { SESSION_CALLS, PERSON_SESSION_CALLS, sessionIn, applySessionOut, dropBinding, writeBinding, OTHER_SEAT_LINE } from './session.js';
 
 export function mcBaseUrl(config = readConfig()) {
   const u = process.env.ORBIT_MC_URL || config.mcUrl;
@@ -26,7 +34,73 @@ export const MISROUTED = '{"status":"acknowledged"}';
 const MISROUTE_RETRIES = 5;
 const misrouteRetry = () => process.env.ORBIT_TEST_MISROUTE_RETRY === '1';
 
-export async function mcCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
+/** The resolver's 404 (§52.3 step 1: an identity that isn't the seat's, one body for unknown and foreign), not a task's 404. */
+export const UNKNOWN_IDENTITY = 'no such session identity on this seat';
+export const isUnknownIdentity = (e) => e instanceof McError && e.status === 404 && e.code === 'not_found' && typeof e.body?.error?.message === 'string' && e.body.error.message.startsWith(UNKNOWN_IDENTITY);
+
+/**
+ * The SessionIn to send with `fn`, or null for none. A seat call from a seat that isn't a ground seat sends none (Mission Control
+ * ignores it there). A person call sends one only when this device holds a ground seat in the call's station: the identity must be
+ * one of the person's own ground seats (§52.3), and a person with none would get the resolver's 404. And only for a Claude session
+ * (t-0466, V179): with none to name (a plain terminal, or one marked plain) Mission Control can't tell a person's two ground seats
+ * apart (400 bad_request, as on a re-enrolled device), so the call goes without `session`, as in 0.14.0.
+ */
+function sessionFor(fn, body, { seatKind, session } = {}) {
+  if (session === false || !SESSION_CALLS.includes(fn) || (body && body.session !== undefined)) return null;
+  if (seatKind !== undefined && seatKind !== 'ground') return null;
+  if (PERSON_SESSION_CALLS.includes(fn)) {
+    let seat = null;
+    try { seat = readSeat(); } catch { seat = null; }
+    if (!seat || (seat.kind && seat.kind !== 'ground')) return null;
+    if (body?.stationId && seat.stationId && body.stationId !== seat.stationId) return null;
+    const s = sessionIn();
+    return s.claudeSessionId ? s : null;
+  }
+  return sessionIn();
+}
+
+const printed = new Set();
+/** A line printed once per process (stderr, so --json stays clean). */
+function sayOnce(line) {
+  if (!line || printed.has(line)) return;
+  printed.add(line);
+  process.stderr.write(`${line}\n`);
+}
+/** An answer's `session` → the cache, and its notice or warning printed once per process. */
+function took(fn, answer) {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer) || !answer.session) return answer;
+  sayOnce(applySessionOut(answer.session));
+  return fn === 'listTasks' && Array.isArray(answer.tasks) ? answer.tasks : answer;
+}
+
+/** V179: groundSession's ops can't run as a plain terminal for a Claude session: their error is §52.7's line (exit 1). */
+export const otherSeatError = () => new OrbitError(OTHER_SEAT_LINE, { code: 'session_other_seat', exitCode: 1 });
+
+export async function mcCall(fn, body, opts = {}) {
+  const s = sessionFor(fn, body, opts);
+  if (!s) return rawCall(fn, body, opts);
+  const csid = s.claudeSessionId;
+  try {
+    return took(fn, await rawCall(fn, { ...body, session: s }, opts));
+  } catch (e) {
+    if (!csid || !isUnknownIdentity(e)) throw e;
+    if (s.id) {
+      dropBinding(csid); // Mission Control doesn't know it (retired and gone, a re-enrolled device, another station)
+      try {
+        return took(fn, await rawCall(fn, { ...body, session: { ...s, id: null } }, opts)); // once, as the default
+      } catch (e2) {
+        if (!isUnknownIdentity(e2)) throw e2;
+      }
+    }
+    // V179: the Claude session's record is another seat's: a plain terminal from now on, said once
+    writeBinding(csid, { plain: true });
+    if (fn === 'groundSession') throw otherSeatError();
+    sayOnce(OTHER_SEAT_LINE);
+    return took(fn, await rawCall(fn, { ...body, session: { claudeSessionId: null, id: null } }, opts));
+  }
+}
+
+async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
   const base = baseUrl ?? mcBaseUrl();
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -65,7 +139,7 @@ export function seatClient(seat, opts = {}) {
   if (!seat?.seatKey) throw new OrbitError('seat.json has no key', { code: 'not_enrolled', hint: 'run: orbit seat add --ground' });
   return {
     seatId: seat.seatId,
-    call: (fn, body, o = {}) => mcCall(fn, body, { token: seat.seatKey, ...opts, ...o }),
+    call: (fn, body, o = {}) => mcCall(fn, body, { token: seat.seatKey, seatKind: seat.kind ?? 'ground', ...opts, ...o }),
   };
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // orbit: the Uplink CLI (CONTRACT v0.5.2 §8, §14, §15, §16, §18; §20 (v0.8.0); §24 (v0.10.0); §32.1 lines 9 and 12 (v0.12.0); §33.4, §34.3,
 // §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
-// orbit orbiters, the status line, the send check). Node 22, ESM.
+// orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer).
+// Node 22, ESM.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { UPLINK_VERSION, CONTRACT_VERSION, CLI_ROOT } from '../src/version.js';
@@ -29,6 +30,7 @@ const COMMANDS = {
   status: () => import('../src/commands/status.js'),
   update: () => import('../src/commands/update.js'),
   heartbeat: () => import('../src/commands/heartbeat.js'),
+  session: () => import('../src/commands/session.js'), // §52.7
 };
 
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
@@ -62,18 +64,29 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        (and your station's own Orbiter, or the web default)
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
   orbit inbox [--json] [--all] [--fyi]                 my open items first (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
-  orbit answer <itemId> [<optionId | "text">]          answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
+  orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
+                                                       answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
                                                        a note on its task, and the seat is rung. Yours to run: a session answers only when you tell it to
   orbit clear <itemId>                                 clear one of my items (clearItem, §20): an action, wake, alert or fyi
-  orbit pull <taskId> [--repo <path>] [--out <dir>]    bring the work home from out.bundle
-  orbit close <taskId> [--pr <n>] [--force]            close a task I created (Mission Control merges a subject's factory PR server-side)
+  orbit pull <taskId> [--repo <path>] [--out <dir>] [--as-owner | --take-over]
+                                                       bring the work home from out.bundle
+  orbit close <taskId> [--pr <n>] [--force] [--as-owner | --take-over]
+                                                       close a task I created (Mission Control merges a subject's factory PR server-side)
+                                                       On a task another session identity of this device owns, answer, pull and close ask
+                                                       first (exit 3): --as-owner acts as that identity here, --take-over moves the task here
+  orbit session new <name> | use <name> [--take-over] | default | list | retire <name> | untrack | track
+                                                       this Claude Code session's identity (§52, Mission Control 0.15.0): replies to its
+                                                       tasks ring only it; the default is everyone else's. new, use, untrack and track need
+                                                       a Claude Code session; use exits 3 when another active tab holds the name.
+                                                       orbit session start --hook is the plugin's start hook's (the block, by identity)
   orbit watch [--timeout <s>] [--json]                 block until a ring for this seat, print it, exit (background command)
   orbit status [--hook] [--json]                       seat, station, version, pending counts
   orbit update                                         update Uplink now
   orbit heartbeat [--state s] [--doorbell <pr>]        seat heartbeat; orbiters register their doorbell with it
   orbit --version [--check-deps]                       the version; --check-deps exits 1 when the CLI can't load its dependencies
 
-Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json (all 0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL.
+Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json (all 0600); sessions/<Claude session id>.json, this
+Claude Code session's identity (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
 A slot key is shown once on the terminal (never stdout unless --key-to-stdout, never in --json, never on disk); paste it into the
 cloud environment's network secret for the Mission Control host (§15.6).
 The device never touches the factory: code travels as git bundles through Mission Control (no gh, no GitHub credential).

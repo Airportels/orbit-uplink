@@ -89,6 +89,10 @@ orbit answer <itemId> [<optionId | "text">]           answer one of your items; 
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
 orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home
 orbit close <taskId> [--pr <n>] [--force]             close a task you created
+                                                      answer, pull and close take --as-owner | --take-over: on a task another
+                                                      session identity owns, they ask first and exit 3
+orbit session new <name> | use <name> [--take-over] | default | list | retire <name> | untrack | track
+                                                      this Claude Code session's identity (Mission Control 0.15.0)
 orbit watch [--timeout <s>] [--since last] [--json]   wait for a ring for this seat, print it, exit (a background command)
 orbit status [--hook] [--json]                        seat, station, version, update notice, pending counts
 orbit update                                          update the plugin and reinstall this CLI (as a copy)

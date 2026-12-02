@@ -6,10 +6,13 @@
 // (the out.bundle is lost). Own-repo: no merge. The device needs no gh and no GitHub credential. Who may close and from which
 // state is Mission Control's call (403 not_creator, 409 invalid_move / not_pulled, …): the error prints its code, `[code] (HTTP n)`,
 // like every other command, with a hint per code below.
+// §52.5 (v0.15.0): a task another identity of this device owns is conflict 2: its question and the two commands (--as-owner,
+// --take-over), exit 3 (src/session.js).
 import { parseArgs } from '../args.js';
 import { requireSeat } from '../store.js';
 import { seatClient } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
+import { ownerFlags, onConflict } from '../session.js';
 
 const HINTS = (taskId, task) => ({
   not_pulled: `run orbit pull ${taskId} first; closing deletes its out.bundle. To close without pulling, pass --force`,
@@ -23,9 +26,10 @@ const HINTS = (taskId, task) => ({
 });
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'force'] });
+  const args = parseArgs(argv, { booleans: ['json', 'force', 'as-owner', 'take-over'] });
   const taskId = args._[0];
-  if (!taskId) throw new OrbitError('usage: orbit close <taskId> [--pr <n>] [--force]', { exitCode: 2 });
+  if (!taskId) throw new OrbitError('usage: orbit close <taskId> [--pr <n>] [--force] [--as-owner | --take-over]', { exitCode: 2 });
+  const flags = ownerFlags(args);
   const seat = requireSeat();
   const mc = seatClient(seat);
   const { task } = await mc.call('getTask', { taskId }); // for the hints and the --pr note; closeTask itself checks the creator and the state
@@ -38,10 +42,13 @@ export async function run(argv) {
     else say('note: --pr is ignored for an own-repo task (its factory PR is never merged; the work comes home with orbit pull)');
   }
   if (args.force) body.force = true;
+  Object.assign(body, flags);
   let res;
   try {
     res = await mc.call('closeTask', body);
   } catch (e) {
+    const code = onConflict(e, 'close', argv, { json: args.json });
+    if (code !== null) return code;
     if (e instanceof McError && HINTS(taskId, task)[e.code]) e.hint = HINTS(taskId, task)[e.code];
     throw e;
   }

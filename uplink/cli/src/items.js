@@ -54,10 +54,10 @@ export function formatItem(item) {
   return lines;
 }
 
-export function formatItems(items, { more = false, fyi = false } = {}) {
+export function formatItems(items, { more = false, fyi = false, mark = () => '' } = {}) {
   if (!items.length) return [`no open items${fyi ? '' : ' (FYIs: orbit inbox --fyi)'}`];
   const lines = [`open items (${items.length}${more ? '+' : ''}), most urgent first${fyi ? ', FYIs last' : ''}:`];
-  for (const it of items) lines.push(...formatItem(it));
+  for (const it of items) { const [first, ...rest] = formatItem(it); lines.push(`${mark(it)}${first}`, ...rest); } // §52.7: another identity's, marked
   if (more) lines.push('… more open items than shown: orbit inbox --items-limit 100, or the Console\'s Inbox');
   return lines;
 }

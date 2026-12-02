@@ -13,4 +13,6 @@ Then:
 
 When the user accepts the work, close the task with `orbit close <taskId>` (Mission Control merges a subject's factory PR into the subject's base server-side, so later tasks build on it, then deletes the task's bundles; it refuses to close a task whose result was never pulled unless `--force` is given).
 
+**When a task belongs to another session (exit 3).** `orbit close`, `orbit pull` and `orbit answer` stop on a task that another Orbit session identity of this device owns, print a question in these words, `<taskId> is <name>'s (last active <when>). Handle it as <name> here, or move it to this session (<this session's name, or default>)?`, then two commands, one with `--as-owner` and one with `--take-over`, and exit 3. Ask the user that question in exactly the words printed, with the two choices: `--as-owner` acts here as the owner's identity, and `--take-over` moves the task (and the tasks stacked on it that the same identity owns) to this session. Then run the command the user picks, as printed. Never pick for them, and never run either one before they answer.
+
 In PowerShell, every `orbit …` command in this file is `orbit.cmd …` (`orbit.cmd inbox`, `orbit.cmd pull <taskId>`, and so on): PowerShell's default policy refuses npm's `orbit.ps1` ("running scripts is disabled"), and `orbit.cmd` isn't refused.
