@@ -16,6 +16,7 @@ import { getIdToken } from '../auth.js';
 import { UPLINK_VERSION, CONTRACT_VERSION, compareVersions } from '../version.js';
 import { McError } from '../errors.js';
 import { isWindows } from '../platform.js';
+import { readBinding, claudeSessionId } from '../session.js';
 
 export const RULES_STUB = [
   'Orbit rules (ground seat):',
@@ -117,12 +118,26 @@ export async function collectStatus({ timeoutMs = 1500, hook = false, session } 
   }
   const count = (r) => (r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : r.status === 'fulfilled' && Array.isArray(r.value?.tasks) ? r.value.tasks.length : null);
   out.pending = { tasks: count(mine), reports: count(reports) };
+  // §53.4 (v0.16.0): this identity's blocked tasks (each a stuck item, or an ask, in the inbox) and those relayed from the Console. The
+  // blocked list stays on `out` (not enumerable) so the start hook can count again once its start call has named the identity.
+  const reportList = reports.status === 'fulfilled' ? (Array.isArray(reports.value) ? reports.value : reports.value?.tasks ?? []) : [];
+  Object.defineProperty(out, 'blocked', { value: reportList.filter((t) => t.state === 'blocked'), enumerable: false });
+  out.stuck = stuckFor(out.blocked, seat);
   const sendingList = sending.status === 'fulfilled' ? (Array.isArray(sending.value) ? sending.value : sending.value?.tasks ?? []) : [];
   out.sending = sendingList.map((t) => ({ id: t.id, kind: t.kind, title: t.title }));
   const waitingList = waiting.status === 'fulfilled' ? (Array.isArray(waiting.value) ? waiting.value : waiting.value?.tasks ?? []) : [];
   out.waiting = waitingList.map((t) => ({ id: t.id, after: t.after?.taskId ?? null, title: t.title }));
   for (const r of [mine, reports]) if (r.status === 'rejected' && !out.errors.includes(r.reason.message)) out.errors.push(r.reason.message);
   return out;
+}
+
+/**
+ * §53.4: { tasks, relayed } of `blocked` (tasks this seat sent, state blocked) that wait on identity `me`: its owner identity, or the
+ * seat's default for a task with none. `me` is this Claude session's cached identity, or the default.
+ */
+export function stuckFor(blocked, seat, me = readBinding(claudeSessionId())?.id ?? `gs-${seat.seatId}`) {
+  const mine = (blocked ?? []).filter((t) => (t.ownerSession?.id ?? `gs-${t.createdBy?.seatId ?? seat.seatId}`) === me);
+  return { tasks: mine.length, relayed: mine.filter((t) => typeof t.relay?.at === 'string').length };
 }
 
 export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
@@ -139,6 +154,7 @@ export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
     const t = s.pending?.tasks ?? '?';
     const r = s.pending?.reports ?? '?';
     lines.push(`Pending: ${t} task${t === 1 ? '' : 's'} assigned to me · ${r} report${r === 1 ? '' : 's'} waiting on me (delivered/blocked) · see /orbit-inbox`);
+    if (s.stuck?.tasks) lines.push(`Stuck: ${s.stuck.tasks} blocked task${s.stuck.tasks === 1 ? '' : 's'} wait${s.stuck.tasks === 1 ? 's' : ''} on you${s.stuck.relayed ? ` (${s.stuck.relayed} relayed from the Console)` : ''} · orbit inbox, then orbit steer <taskId> "…" or orbit cancel <taskId>`); // §53.4
     if (Array.isArray(s.orbiters)) lines.push(orbitersLine(s.orbiters)); // §41 G7
     if (s.waiting?.length) lines.push(`Waiting: ${s.waiting.map((x) => `${x.id} on ${x.after ?? '?'}`).join(' · ')} (each starts when the task it waits on delivers)`);
     if (s.sending?.length) lines.push(`Sending: ${s.sending.length} interrupted send${s.sending.length === 1 ? '' : 's'} (in.bundle not confirmed): ${s.sending.map((x) => `orbit send --resume ${x.id}${x.kind === 'ownrepo' ? ' --repo <path>' : ''}`).join(' · ')}`);

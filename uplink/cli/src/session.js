@@ -21,7 +21,7 @@ const GS_ID_RE = /^gs-[a-z0-9-]{1,120}$/;
 
 /** §52.3: the calls that take `session`. The seat calls (groundSession included) and the person calls. */
 export const SEAT_SESSION_CALLS = Object.freeze(['createTask', 'closeTask', 'getTask', 'listTasks', 'getResultDownload', 'mintRtdbToken', 'groundSession']);
-export const PERSON_SESSION_CALLS = Object.freeze(['answerItem', 'clearItem', 'listItems']);
+export const PERSON_SESSION_CALLS = Object.freeze(['answerItem', 'clearItem', 'listItems', 'unstickTask']); // unstickTask: §53.2 (0.16.0)
 export const SESSION_CALLS = Object.freeze([...SEAT_SESSION_CALLS, ...PERSON_SESSION_CALLS]);
 
 /** The Claude Code session this process runs in (CLAUDE_CODE_SESSION_ID), or null: a plain terminal, or an id of another shape. */

@@ -11,7 +11,7 @@ import { requireSeat, readSeat, orbitHome, ensureHome } from '../store.js';
 import { seatClient } from '../mc.js';
 import { McError, OrbitError } from '../errors.js';
 import { claudeSessionId, CLAUDE_SESSION_RE, otherTabLine, takeOverLine, sameSessionLine, lastActiveWords, sessionsDir, isPlainMarked, OTHER_SEAT_LINE } from '../session.js';
-import { collectStatus, formatBlock } from './status.js';
+import { collectStatus, formatBlock, stuckFor } from './status.js';
 import { isWindows } from '../platform.js';
 import { git } from '../git.js';
 
@@ -249,6 +249,7 @@ export async function startHook() {
       mc ? mc.call('listTasks', { createdBy: 'me', states: OPEN }, { session: false }).catch(() => null) : null,
     ]);
     const sessionLines = !seat ? [] : otherSeat ? [OTHER_SEAT_LINE] : startLines({ answer, tasks: Array.isArray(tasks) ? tasks : tasks?.tasks, seat });
+    if (seat && status?.blocked) status.stuck = stuckFor(status.blocked, seat); // §53.4: counted again, now the start call has cached this session's identity
     process.stdout.write(formatBlock(status, { hook: true, sessionLines }) + '\n');
   } catch (e) {
     process.stdout.write(`Orbit: status unavailable (${e?.message ?? e}). Fix: ${e?.hint ?? `check ${isWindows() ? orbitHome() : '~/.orbit'} and ORBIT_MC_URL`}.\n`);

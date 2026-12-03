@@ -89,8 +89,10 @@ orbit answer <itemId> [<optionId | "text">]           answer one of your items; 
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
 orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home
 orbit close <taskId> [--pr <n>] [--force]             close a task you created
-                                                      answer, pull and close take --as-owner | --take-over: on a task another
-                                                      session identity owns, they ask first and exit 3
+orbit steer <taskId> "<words>" | --body-file <f>      a blocked task of yours: tell its Orbiter how to get past the block
+orbit cancel <taskId>                                 a blocked task of yours: abort it (Mission Control 0.16.0)
+                                                      answer, pull, close, steer and cancel take --as-owner | --take-over: on a
+                                                      task another session identity owns, they ask first and exit 3
 orbit session new <name> | use <name> [--take-over] | default | list | retire <name> | untrack | track
                                                       this Claude Code session's identity (Mission Control 0.15.0)
 orbit watch [--timeout <s>] [--since last] [--json]   wait for a ring for this seat, print it, exit (a background command)
@@ -137,7 +139,15 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
 - `orbit answer <itemId> <optionId | "text">`: a word that is one of the item's option ids is sent as the option, anything else as
   text (only where the item allows text). `--option` / `--text` force one. An action takes no answer (`orbit answer <itemId>` =
   done). Your answer becomes a note on the task, a blocked task of yours is readied again, and its Orbiter is rung.
-- `orbit clear <itemId>`: an action, wake, alert or FYI. A go or decision is answered, not cleared.
+- `orbit clear <itemId>`: an action, wake, alert or FYI. A go or decision is answered, not cleared. An item that is how a blocked
+  task's block reaches you (a `stuck` item, or a blocked report's ask) can't be cleared while the task is blocked: steer or cancel the
+  task instead.
+- **A blocked task** (Mission Control 0.16.0) reaches you as a `stuck` item with the Orbiter's need, or as its ask. Your ways out:
+  `orbit steer <taskId> "<words>"` (or `--body-file <f>`; your words go to the Orbiter as they are, up to 4,000 characters, and the
+  task is readied again), or `orbit cancel <taskId>` (only a blocked task). The Console can also relay it to the Mac session that
+  owns it: `orbit inbox` lists relayed tasks first and marks them picked up, and `orbit status` and the session's start block count
+  the blocked tasks waiting on this identity. A cancelled task shows who cancelled it, when and why for a day without `--all`.
+  Against a Mission Control older than 0.16.0, `orbit steer` and `orbit cancel` say it needs 0.16.0.
 - A Claude session on this Mac **never answers an item on its own**: it shows the item and leaves `orbit answer` to you, unless you
   tell it which answer to send.
 
@@ -174,7 +184,8 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
 - A send that fails after the task is created leaves it `sending`: `orbit send --resume <taskId>` finishes it. `orbit status` and
   `orbit inbox` list such tasks with that command.
 - `orbit pull <taskId>`: own-repo work arrives as a local branch `orbit/<taskId>` (snapshot work as patches on it); no-repo work as
-  files under `--out`. Uplink never pushes to your origin.
+  files under `--out`; a no-repo delivery with no files prints "nothing to bring home" and exits 0. Uplink never pushes to your
+  origin.
 - `orbit close <taskId>`: Mission Control merges a no-repo task's result and closes the task; it refuses before `orbit pull` unless
   `--force`.
 

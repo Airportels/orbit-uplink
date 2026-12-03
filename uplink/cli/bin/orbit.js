@@ -31,6 +31,8 @@ const COMMANDS = {
   update: () => import('../src/commands/update.js'),
   heartbeat: () => import('../src/commands/heartbeat.js'),
   session: () => import('../src/commands/session.js'), // §52.7
+  steer: () => import('../src/commands/steer.js'), // §53.4
+  cancel: () => import('../src/commands/cancel.js'), // §53.4
 };
 
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
@@ -74,6 +76,12 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        close a task I created (Mission Control merges a subject's factory PR server-side)
                                                        On a task another session identity of this device owns, answer, pull and close ask
                                                        first (exit 3): --as-owner acts as that identity here, --take-over moves the task here
+  orbit steer <taskId> "<words>" | --body-file <f> [--as-owner | --take-over]
+                                                       tell the Orbiter of a blocked task you sent how to get past its block (§53,
+                                                       Mission Control 0.16.0): your words go as given, and the task is ready again
+  orbit cancel <taskId> [--as-owner | --take-over]     abort a blocked task you sent (its branch stays). Steer and cancel are yours to
+                                                       run: a session runs them only on your own words. --as-owner makes this Claude
+                                                       session that identity, so a later --take-over from it moves nothing
   orbit session new <name> | use <name> [--take-over] | default | list | retire <name> | untrack | track
                                                        this Claude Code session's identity (§52, Mission Control 0.15.0): replies to its
                                                        tasks ring only it; the default is everyone else's. new, use, untrack and track need

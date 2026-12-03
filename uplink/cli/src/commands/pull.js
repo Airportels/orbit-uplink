@@ -85,7 +85,15 @@ export async function run(argv) {
       out = { ...out, mode, ...(recorded !== mode && { recordedMode: recorded }), repo: root };
     } else {
       const outDir = resolve(args.out && args.out !== true ? String(args.out) : 'orbit-pull');
-      out = pullSubjectFromBundle({ bundle: file, taskId, outDir });
+      try {
+        out = pullSubjectFromBundle({ bundle: file, taskId, outDir });
+      } catch (e) {
+        if (e?.code !== 'nothing_to_pull') throw e;
+        // §53.8 (V193): a no-repo delivery with no files under tasks/<taskId>/: nothing written, exit 0
+        if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, workBranch: task.workBranch, nothing: true }));
+        else console.log(`nothing to bring home: ${taskId} delivered no files`);
+        return 0;
+      }
       say(`pulled ${task.workBranch} → ${out.outDir} (${out.files.length} file${out.files.length === 1 ? '' : 's'}: ${out.files.map((f) => f.replace(`tasks/${taskId}/`, '')).slice(0, 8).join(', ')}${out.files.length > 8 ? ', …' : ''})`);
     }
     if (task.after?.taskId) say(`stacked after ${task.after.taskId}: its work is in ${task.workBranch} too (the orbiter cut this task from it); review them together, or pull ${task.after.taskId} first`);

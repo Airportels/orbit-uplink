@@ -15,6 +15,15 @@ import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
 import { formatItems, listMyItems, withItemHints } from '../items.js';
 
+// §53.3, §53.4, §53.8 (v0.16.0): relayed tasks (Task.relay) come first, marked "relayed from the Console <when>"; run as the identity
+// that owns one, the inbox sends unstickTask { action: 'seen' } once for each relay it shows that isn't marked, after printing, and a
+// failed seen (any error) changes nothing here and is tried again next run; any other identity sees it marked [<name>] and sends
+// nothing. A cancelled task says who cancelled it, when and why (Task.cancel; "cancelled" alone without one), and a recent one (24 h)
+// shows without --all, so a `cancelled` ring's task can be read. A task's newest `steer:` note is shown whole (up to 4,007 code points:
+// never clipped, V201).
+const RECENT_CANCEL_MS = 24 * 60 * 60 * 1000;
+const SEEN_MS = 2000;
+
 const tasksOf = (x) => (Array.isArray(x) ? x : x?.tasks ?? []);
 const latest = (reports) => [...(reports ?? [])].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
 const when = (iso) => (iso ? iso.replace('T', ' ').slice(0, 16) + 'Z' : '');
@@ -25,12 +34,14 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   const byId = new Map();
   for (const t of [...tasksOf(mine), ...tasksOf(created)]) byId.set(t.id, t);
   let tasks = [...byId.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id < b.id ? 1 : -1));
-  if (!all) tasks = tasks.filter((t) => !['closed', 'cancelled'].includes(t.state));
+  const recentCancel = (t) => t.state === 'cancelled' && Date.now() - Date.parse(t.cancel?.at ?? '') <= RECENT_CANCEL_MS; // §53.8
+  if (!all) tasks = tasks.filter((t) => t.state !== 'closed' && (t.state !== 'cancelled' || recentCancel(t)));
   tasks = tasks.slice(0, limit);
   const details = await Promise.all(tasks.map((t) => mc.call('getTask', { taskId: t.id }).catch(() => null)));
   return tasks.map((t, i) => {
     const d = details[i];
-    return { task: d?.task ?? t, latestReport: latest(d?.reports), notes: d?.notes?.length ?? 0, side: t.createdBy?.seatId === seat.seatId ? 'created' : 'assigned' };
+    const steer = [...(d?.notes ?? [])].filter((n) => typeof n?.body === 'string' && n.body.startsWith('steer: ')).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
+    return { task: d?.task ?? t, latestReport: latest(d?.reports), notes: d?.notes?.length ?? 0, ...(steer && { steer }), side: t.createdBy?.seatId === seat.seatId ? 'created' : 'assigned' };
   });
 }
 
@@ -72,22 +83,51 @@ export function bySession(tasks, items, seat, me = readBinding(claudeSessionId()
   const taskMark = (t) => markOf(t.id);
   const itemMark = (it) => markOf(it.taskId);
   const ownFirst = (xs, mark) => [...xs.filter((x) => !mark(x)), ...xs.filter((x) => mark(x))];
-  return { tasks: ownFirst(tasks, (i) => taskMark(i.task)), items: items ? ownFirst(items, itemMark) : items, taskMark, itemMark };
+  const relayedFirst = (xs) => [...xs.filter((i) => isRelayed(i.task)), ...xs.filter((i) => !isRelayed(i.task))]; // §53.4
+  return { tasks: relayedFirst(ownFirst(tasks, (i) => taskMark(i.task))), items: items ? ownFirst(items, itemMark) : items, taskMark, itemMark, myId };
+}
+
+/** §53.3: a task relayed from the Console and still blocked. */
+export const isRelayed = (t) => t?.state === 'blocked' && !!t.relay && typeof t.relay.at === 'string';
+
+/** §53.8: a cancelled task's words: "cancelled (<by>) <when>: <reason>", ": <reason>" left out when null; "cancelled" without Task.cancel. */
+export function cancelWords(t) {
+  const c = t?.cancel;
+  if (!c || typeof c.at !== 'string') return 'cancelled';
+  return `cancelled (${c.by ?? '?'}) ${when(c.at)}${c.reason ? `: ${c.reason}` : ''}`;
+}
+
+/**
+ * §53.3: unstickTask { action: 'seen' } once for each relay shown that isn't marked yet, only for the relays this session's identity
+ * owns (`mark` empty); never fails or holds the inbox (each under SEEN_MS, errors swallowed: the next run tries again, nothing is
+ * asked). A plain terminal names this seat's default identity, so Mission Control can place it on this seat. → how many were sent.
+ */
+export async function markSeen(tasks, { mark, seat, mc, claude = claudeSessionId() }) {
+  const due = tasks.filter((i) => isRelayed(i.task) && !i.task.relay.seen && !mark(i.task));
+  await Promise.all(due.map((i) => mc.call('unstickTask', {
+    taskId: i.task.id,
+    action: 'seen',
+    ...(!claude && { session: { claudeSessionId: null, id: `gs-${seat.seatId}` } }),
+  }, { timeoutMs: SEEN_MS }).catch(() => null)));
+  return due.length;
 }
 
 export function formatInbox(items, seat, { mark = () => '' } = {}) {
   if (!items.length) return `inbox empty for ${seat.seatId} (no open tasks created by or assigned to me)`;
   const lines = [];
-  for (const { task: t, latestReport: r, notes, side } of items) {
+  for (const { task: t, latestReport: r, notes, side, steer } of items) {
     const who = side === 'created' ? `→ ${t.assignedSeatId}` : `← ${t.createdBy?.seatId ?? '?'}`;
     const what = t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
     lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
+    if (isRelayed(t)) lines.push(`        relayed from the Console ${when(t.relay.at)}${t.relay.seen ? ' (picked up)' : ''}: orbit steer ${t.id} "…" or orbit cancel ${t.id}`); // §53.4
+    if (t.state === 'cancelled') lines.push(`        ${cancelWords(t)}`); // §53.8
     if (t.state === 'waiting') lines.push(`        waiting on ${t.after?.taskId ?? '?'}; it starts when that task delivers${t.after?.auto ? ' (stacked by Mission Control: the same folders)' : ''}`);
     else if (t.state === 'sending') lines.push(`        in.bundle not confirmed (an interrupted send): orbit send --resume ${t.id}${t.kind === 'ownrepo' ? ' --repo <path>' : ''}`);
     else if (r) {
       const did = (r.did ?? []).slice(-2).join('; ');
       lines.push(`        ${r.kind} by ${r.seatId} ${when(r.createdAt)}${r.state ? ` · state: ${r.state}` : ''}${did ? ` · did: ${did}` : ''}${r.need ? ` · need: ${r.need}` : ''}${r.next ? ` · next: ${r.next}` : ''}${r.links?.pr ? ` · pr ${r.links.pr}` : ''}${r.links?.branch ? ` · branch ${r.links.branch}` : ''}`);
     } else lines.push('        (no report yet)');
+    if (steer) lines.push(`        ${steer.body.slice(0, 5)} (${when(steer.createdAt)}): ${steer.body.slice(7)}`); // the whole note: never clipped (V201)
   }
   return lines.join('\n');
 }
@@ -110,8 +150,9 @@ export async function run(argv) {
     console.log(JSON.stringify({
       items: items.items,
       ...(items.items ? { handles: items.handles, ...(items.more && { more: true }) } : { itemsError: items.error }),
-      tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes })),
+      tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }) })),
     }, null, 2));
+    await seenAfter(tasks, order, seat);
     return 0;
   }
   const out = items.items
@@ -119,5 +160,15 @@ export async function run(argv) {
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`];
   out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t) }));
   console.log(out.join('\n'));
+  await seenAfter(tasks, order, seat); // §53.3: after the output, so it never holds it
   return 0;
+}
+
+/** §53.3's picked-up mark, after the inbox is printed: only with a sign-in, never an error. */
+async function seenAfter(tasks, order, seat) {
+  if (!tasks.some((i) => isRelayed(i.task))) return;
+  try {
+    if (!readPerson()) return;
+    await markSeen(tasks, { mark: (t) => order.taskMark(t), seat, mc: personClient(await getIdToken()) });
+  } catch { /* the next run tries again */ }
 }

@@ -1,9 +1,13 @@
 // The person's inbox items (CONTRACT §20, v0.8.0, M23): shared by `orbit inbox`, `orbit answer` and `orbit clear`.
 // Items are person calls (`listItems`, `answerItem`, `clearItem`) with the ID token from `orbit login`; a seat key cannot read them.
 // Nothing here answers anything on its own: `orbit answer` is the person's (§20.4, the plugin's guidance).
+// §53.1, §53.4 (v0.16.0): a `stuck` item (a blocked report without an ask) shows the Orbiter's need with `orbit steer` and `orbit
+// cancel`; a block's own item (`block: true`) never suggests `orbit clear` (Mission Control refuses it: task_stuck).
 import { McError } from './errors.js';
 
 export const ITEM_KINDS = ['go', 'decision', 'action', 'wake', 'alert', 'fyi'];
+/** §53.1: Mission Control 0.16.0's kind for a blocked report without an ask. Asked for by name only with a fallback (0.15.0 refuses it). */
+export const STUCK = 'stuck';
 const ID_RE = /^[a-z0-9-]+$/;
 
 /** Hints for the §20 error codes (and the §17.1 gate), attached to an McError that has none. */
@@ -16,6 +20,7 @@ export const ITEM_HINTS = {
   not_answerable: 'a wake, alert or fyi is cleared, not answered: orbit clear <itemId>',
   not_clearable: 'a go or a decision is answered, not cleared: orbit answer <itemId> <optionId | "text">',
   bad_answer: 'see the item\'s options in orbit inbox; a text answer only where it says "or answer in text"',
+  use_unstick: 'a stuck item takes no answer: orbit steer <taskId> "<words>", or orbit cancel <taskId> (see orbit inbox)', // §53.1
 };
 
 export function withItemHints(e) {
@@ -45,10 +50,16 @@ export function formatItem(item) {
     for (const o of opts) lines.push(`          ${o.recommended ? '*' : ' '} ${o.id.padEnd(w)}  ${o.label}${o.recommended ? ' (recommended)' : ''}${o.effect ? ` · ${o.effect}` : ''}`);
   }
   if (item.state === 'open') {
-    if (item.kind === 'go' || item.kind === 'decision') {
+    const unstick = item.taskId ? [`        steer: orbit steer ${item.taskId} "…"`, `        or cancel: orbit cancel ${item.taskId}`] : [];
+    if (item.kind === STUCK) lines.push(...unstick); // §53.1: no answer, no clear: the sender steers or cancels
+    else if (item.kind === 'go' || item.kind === 'decision') {
       const how = [opts.length ? '<optionId>' : null, item.allowText ? '"text"' : null].filter(Boolean).join(' | ');
       lines.push(`        answer: orbit answer ${item.id} ${how}${item.allowText && opts.length ? '   (or answer in text)' : ''}`);
-    } else if (item.kind === 'action') lines.push(`        when done: orbit answer ${item.id}   (or orbit clear ${item.id})`);
+      if (item.block) lines.push(...unstick);
+    } else if (item.kind === 'action') {
+      lines.push(`        when done: orbit answer ${item.id}${item.block ? '' : `   (or orbit clear ${item.id})`}`); // a block's item: no clear (§53.1)
+      if (item.block) lines.push(...unstick);
+    } else if (item.block) lines.push(...unstick);
     else lines.push(`        clear: orbit clear ${item.id}`);
   }
   return lines;
@@ -62,9 +73,19 @@ export function formatItems(items, { more = false, fyi = false, mark = () => '' 
   return lines;
 }
 
-/** One page of the caller's items (listItems: open, no FYI unless `fyi`). → { items, handles, next? } */
+/**
+ * One page of the caller's items (listItems: open, no FYI unless `fyi`). → { items, handles, next? }. With `fyi` it names every kind,
+ * `stuck` too (§53.1); a Mission Control older than 0.16.0 refuses that kind (400), and then it asks again without it.
+ */
 export async function listMyItems(mc, stationId, { fyi = false, limit = 50, cursor } = {}) {
-  return mc.call('listItems', { stationId, ...(fyi && { kinds: ITEM_KINDS }), limit, ...(cursor && { cursor }) });
+  const ask = (kinds) => mc.call('listItems', { stationId, ...(kinds && { kinds }), limit, ...(cursor && { cursor }) });
+  if (!fyi) return ask(null);
+  try {
+    return await ask([...ITEM_KINDS, STUCK]);
+  } catch (e) {
+    if (e instanceof McError && e.status === 400) return ask(ITEM_KINDS);
+    throw e;
+  }
 }
 
 /** The caller's open item `itemId`, looked up through listItems (every kind, every page), or null. */
