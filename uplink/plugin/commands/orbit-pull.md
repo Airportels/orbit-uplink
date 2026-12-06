@@ -1,8 +1,10 @@
 ---
 description: Bring an Orbit task's work home from its out.bundle (own-repo → a local branch orbit/<taskId>; subject → ./orbit-pull/tasks/<taskId>)
 argument-hint: <taskId> [--repo <path>] [--out <dir>]
-allowed-tools: Bash(orbit pull:*), PowerShell(orbit.cmd pull:*), Bash(orbit inbox:*), PowerShell(orbit.cmd inbox:*), Bash(orbit close:*), PowerShell(orbit.cmd close:*), Bash(git log:*), PowerShell(git log:*), Bash(git diff:*), PowerShell(git diff:*), Bash(git status:*), PowerShell(git status:*)
+allowed-tools: Bash(orbit pull:*), PowerShell(orbit.cmd pull:*), Bash(orbit usage:*), PowerShell(orbit.cmd usage:*), Bash(orbit inbox:*), PowerShell(orbit.cmd inbox:*), Bash(orbit close:*), PowerShell(orbit.cmd close:*), Bash(git log:*), PowerShell(git log:*), Bash(git diff:*), PowerShell(git diff:*), Bash(git status:*), PowerShell(git status:*)
 ---
+
+**Usage first, when you can read it.** If this session has the Claude app's usage tool, read the plan's limits and run `orbit usage --five-hour <the 5-hour figure, 0-1> --usage <the all-models weekly figure, 0-1>` (there as `orbit.cmd usage …`), adding `--five-hour-resets` and `--weekly-resets` (ISO times) when the tool gives them. Never guess a figure or reuse one across a reset; without the tool, skip this. A failed `orbit usage` never stops the pull.
 
 Run `orbit pull $ARGUMENTS` with the Bash tool, or the PowerShell tool when Claude Code uses that (there as `orbit.cmd pull $ARGUMENTS`) (if no taskId was given, run `orbit inbox` first and ask which delivered task). It downloads the orbiter's `out.bundle` from Mission Control, verifies it and brings the work in; nothing on this computer touches the factory. Show the output.
 

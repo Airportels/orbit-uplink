@@ -61,6 +61,7 @@ To undo the install in your own folder: remove the line ending in `# added by or
 ```
 orbit setup [--station <s>] [--account <label>] [--config <file>] [--json]   set this device up, or repair it (above)
 orbit setup --cli-only [--json]   bring only this CLI to this copy's version and check it (in Claude Code: /orbit:orbit-update, which brings it to the plugin's version)
+                                  Both make Orbit Claude Code's status line (below); --no-statusline skips that once
 orbit login                                           Google sign-in in the browser → ~/.orbit/person.json. Any Google account an admin invited;
                                                       a refusal says why (not invited, a domain Orbit doesn't take, an unverified email),
                                                       exits 1 and leaves person.json as it was
@@ -97,6 +98,9 @@ orbit session new <name> | use <name> [--take-over] | default | list | retire <n
                                                       this Claude Code session's identity (Mission Control 0.15.0)
 orbit watch [--timeout <s>] [--since last] [--json]   wait for a ring for this seat, print it, exit (a background command)
 orbit status [--hook] [--json]                        seat, station, version, update notice, pending counts
+orbit statusline [off | on | status [--json]]         Claude Code's status line (below): off puts your own back, on turns Orbit's back
+orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--json]
+                                                      this device's Claude usage: with flags, save and send it; with none, show it
 orbit update                                          update the plugin and reinstall this CLI (as a copy)
 orbit heartbeat [--state s] [--doorbell <pr>]         one heartbeat (orbiters register their doorbell with it)
 orbit --version [--check-deps]                        the version; --check-deps exits 1 when the CLI can't load its dependencies
@@ -188,6 +192,53 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
   origin.
 - `orbit close <taskId>`: Mission Control merges a no-repo task's result and closes the task; it refuses before `orbit pull` unless
   `--force`.
+
+## Your Claude usage: the status line
+
+Orbit keeps a record of each person's Claude plan usage, the 5-hour window and the week, even for work that never leaves their
+computer. Claude Code gives those two meters only to its status-line command, so on a computer whose seat is a ground seat,
+`orbit setup` (and `/orbit:orbit-update`) makes Orbit that command, in your Claude Code user settings (`~/.claude/settings.json`, or
+`settings.json` in `CLAUDE_CONFIG_DIR`): `"statusLine": { "type": "command", "command": "<orbit> statusline" }`. A computer set up
+before 0.19.0 gets the same once, at its first session start on 0.19.0, with the line
+`Orbit now reads this device's Claude usage through Claude Code's status line; ...`; if it can't use the file, it says why once and
+leaves it (`orbit statusline on` tries again).
+
+- **Where Claude Code runs no status line, the device reports nothing:** in a folder you haven't trusted (Claude Code shows the
+  status line only after you accept the workspace trust prompt), and when `disableAllHooks` is set in your settings (it turns the
+  status line off too). Trust the folder, or take `disableAllHooks` out, and the next refresh reports again.
+
+- **Your own status line stays.** If you had one, its command is kept in Orbit's folder and Orbit runs it, with the same input:
+  what it prints is what you see. With none, Orbit's own line shows: `Orbit · <session name> · 5h 12% · week 41%`. It gets 30
+  seconds, and it is stopped, with anything it started, when Claude Code cancels the run or the 30 seconds are up. Once it has
+  ended by itself Orbit stops nothing: a background job your script starts (a cache it refreshes, say) carries on, as it did before
+  Orbit. What it writes to stderr goes to Claude Code's debug log, as before. If you remove your own status line while Orbit's is
+  on, it stays removed: Orbit's own line shows, and `off` takes the key out. If Orbit's folder was removed, Orbit can't tell
+  whether you had a status line of your own: it says so once, and if you had one, set it again in that settings file, then run
+  `orbit statusline on`.
+- **What it sends**, only when a meter moves by a point or a reset time changes (at most once a minute), or every 30 minutes: the
+  two figures, their reset times and the Claude session's id. Never your folder, model, cost, transcript or any text. It never
+  slows the line: the line never waits on the network, and a send that fails is dropped (the next change sends).
+- **The file:** setup rewrites it whole, with every other setting as it was, and its indent, line ends and byte-order mark kept; a
+  file with a second name (a hard link) is left alone, as any file Orbit can't use: setup says why. The backup of your own file is in
+  Orbit's folder (`backups/`, readable only by you; `orbit statusline status` says where), never beside your settings: the first
+  copy that holds a status line of your own is never overwritten. Orbit writes its own record before it changes the file, so the
+  file never changes without it. A file that isn't valid JSON, belongs to another user (a setup run under `sudo`), or can't be
+  written, is left alone: setup says why and goes on.
+- **On Windows** Claude Code runs the status line through Git Bash when it's installed, else PowerShell, so Orbit writes a command
+  both run: forward slashes and a first word without quotes (`node C:/Users/you/.orbit/npm/node_modules/@airportels/orbit-cli/bin/orbit.js
+  statusline`, the script in double quotes if its path has a space; `orbit.cmd statusline` when node can't be named that way, since
+  PowerShell's default policy refuses npm's `orbit.ps1`). Your own status line runs through the same shell Claude Code would use:
+  Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`, else the one beside git, in Program Files, in your user's Programs folder or scoop's),
+  else Windows PowerShell; `orbit statusline status` says which, and where it was found. It gets 30 seconds. On Windows a run that
+  is ended outright gives Orbit no signal, so when Claude Code cancels a run that way your own status line runs to its own end;
+  whether Claude Code ends a run that way is checked on a real device before the release.
+- **Off:** `orbit statusline off` puts your own status line back (or removes the setting) and is remembered: later setups and
+  updates leave it off. While it is off Orbit saves and sends nothing, even where the file it couldn't change still names it. `orbit statusline on` turns it back; `orbit statusline status` says which. `orbit setup --no-statusline`
+  skips the step once.
+- **Where no status line runs** (`claude -p`, and the Claude desktop app's sessions), a session that can read the plan's limits
+  passes them to `orbit usage --five-hour <0–1> --usage <0–1>`; Orbit's session-start block asks it to.
+- Orbit's folder holds `statusline.json` (on or off, your own status line), `usage.json` (the last figures) and
+  `usage-send.json` (the last send).
 
 ## Rings and updates
 

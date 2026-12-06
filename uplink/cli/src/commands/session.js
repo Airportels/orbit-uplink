@@ -4,6 +4,7 @@
 // Mission Control older than 0.15.0 (no groundSession: a 404 that isn't Mission Control's own JSON) it says it needs 0.15.0; every other
 // command works as before. A name is a label, never an instruction (R31): shown as given.
 // `start --hook` (§52.7, GS1 Task 5) is the plugin's start hook's: see startHook below.
+import { startStep } from '../statusline-step.js';
 import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -251,6 +252,8 @@ export async function startHook() {
     const sessionLines = !seat ? [] : otherSeat ? [OTHER_SEAT_LINE] : startLines({ answer, tasks: Array.isArray(tasks) ? tasks : tasks?.tasks, seat });
     if (seat && status?.blocked) status.stuck = stuckFor(status.blocked, seat); // §53.4: counted again, now the start call has cached this session's identity
     process.stdout.write(formatBlock(status, { hook: true, sessionLines }) + '\n');
+    const line = startStep(); // §57.4 (t-0777): a device already set up gets the status line once, after the block
+    if (line) process.stdout.write(`${line}\n`);
   } catch (e) {
     process.stdout.write(`Orbit: status unavailable (${e?.message ?? e}). Fix: ${e?.hint ?? `check ${isWindows() ? orbitHome() : '~/.orbit'} and ORBIT_MC_URL`}.\n`);
   }

@@ -2,6 +2,7 @@
 //            [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/] [--install-cmd c] [--test-cmd c])
 //            [--space <spaceId>] [--review-by x] [--json]
 // orbit send --resume <taskId> [--repo <path>] [--json]
+// orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
 // orbit send --help
 // §32.1 line 9 (v0.12.0, the manager's R1): `--space <spaceId>` names the station (a space, §25) the task lives in: createTask takes
 // `spaceId` (§25.3), and without it Mission Control files the task in the sender's personal space. Its refusals read: 404 "you
@@ -26,7 +27,16 @@
 // orbiter_not_yours, a choice with ok: false its why, each in Mission Control's words (PICK_WORDS); listSendChoices' not_allowed, and
 // with --space its 404 or station_archived, are refused as today. Anything else skips the check with one note: Mission Control is
 // the gate, and createTask's own refusals for these codes print the same line (withSendHints). Never on --resume.
-import { readFileSync, rmSync } from 'node:fs';
+// §56.9 (v0.20.0, t-0818): `--formation <name>` sends work to a Formation (a team of Orbiters with roles and a map, §56) instead of
+// an Orbiter: createTask { formation: { name, repo? }, title, brief, spaceId? } (56.7) finds the unarchived Formation by name
+// (ignoring case) and answers { runId, state: "intake" }; its orchestrator takes the work in. No Orbiter is named, nothing is built
+// or uploaded. `--repo` names one of the Formation's repos as owner/name, https://github.com/owner/name (with .git or a trailing
+// slash) or git@github.com:owner/name(.git); a local path and any other form are refused, as are an Orbiter id, --project,
+// --subject, --after, --touches, --mode, --line, --review-by, --install-cmd, --test-cmd and --brief beside --brief-file, each before
+// any call (t-0830: what a Formation send would otherwise ignore). createTask's session (§52.3) makes the
+// sending session the run's ownerSession, so its items and the result ring this session. The refusals read in plain words
+// (FORMATION_WORDS); with --space, its 404 and station_archived read as a normal send's.
+import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readPerson } from '../store.js';
@@ -39,9 +49,11 @@ import { putBundle } from '../bundle.js';
 import { isGitRepo, repoRoot, isClean } from '../git.js';
 import { completeSeat } from './seat.js';
 
-const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] | orbit send --resume <taskId> [--repo <path>]';
+const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
+const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--json]';
 export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject <name> | --repo <path> --project <name>) [options]
        orbit send --resume <taskId> [--repo <path>]
+       orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]
 
   --title "…"           the task's title (≤ 120 characters)
   --brief-file <f>      the brief, from a file (or --brief "…"; default: the title)
@@ -55,7 +67,12 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --space <id>          the station (a space) the task lives in (default: your own; see orbit stations)
   --install-cmd <c>, --test-cmd <c>, --review-by <x>
   --resume <taskId>     finish an interrupted send
-  --json                one JSON line: the task, its branches, its spaceId and the bundle
+  --formation <name>    send to a Formation (a team of Orbiters, Mission Control 0.20.0) instead of an Orbiter: its
+                        orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --project,
+                        --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd; --repo is then one of
+                        the Formation's repos, as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.
+                        Nothing is built or uploaded; the run's gates, questions and result come to this session and your inbox
+  --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run)
 
   The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
 `;
@@ -295,6 +312,120 @@ async function resume({ args, seat, mc, say }) {
   }
 }
 
+// ── §56.9: orbit send --formation ──
+const FORMATION_NAME_MAX = 60; // 56.1: a Formation's name, in code points
+const RUN_TITLE_MAX = 120; // 56.1: a run's title
+const BRIEF_MAX = 20000;
+const cps = (v) => Array.from(String(v)).length;
+const GH_OWNER = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})';
+const GH_NAME = '[A-Za-z0-9._-]{1,100}';
+const REPO_RE = new RegExp(`^(${GH_OWNER})/(${GH_NAME})$`);
+const REPO_URL_RE = new RegExp(`^https://github\\.com/(${GH_OWNER})/(${GH_NAME}?)(?:\\.git)?/?$`, 'i');
+const REPO_SSH_RE = new RegExp(`^git@github\\.com:(${GH_OWNER})/(${GH_NAME}?)(?:\\.git)?$`, 'i');
+/** The forms --repo takes with --formation, in the words of every refusal (t-0830). */
+const REPO_FORMS = 'owner/name, https://github.com/owner/name (with .git or a trailing slash) or git@github.com:owner/name.git';
+/**
+ * --repo for a Formation send: one of the Formation's repos → owner/name. It takes owner/name, https://github.com/owner/name (with
+ * .git or a trailing slash) and git@github.com:owner/name(.git), the forms a person pastes. A local path (absolute, ./ or ../, ~, a
+ * backslash or a drive, more than one /, or a folder that exists here) is refused before any call: the Formation's members work in
+ * the repo attached to them, never in this device's clone. An owner/name that is also a folder here says so (t-0830), and any other
+ * URL (another host, a page under the repo, http, ssh://) names the forms taken.
+ */
+export function formationRepoOf(v) {
+  if (v === true || String(v).trim() === '') throw new OrbitError(`--repo needs one of the Formation's repos, as owner/name\nusage: ${FORMATION_USAGE}`, { exitCode: 2 });
+  const raw = String(v).trim();
+  const local = () => new OrbitError(`--repo ${raw} looks like a local path: with --formation, --repo names one of the Formation's repos on GitHub, as ${REPO_FORMS} (its members work in the copy attached to them)`, { code: 'bad_repo', exitCode: 2, hint: 'the Formation\'s Repos tab in the Console lists them; leave --repo out for a factory run' });
+  const notAForm = () => new OrbitError(`--repo ${raw} isn't a form --formation takes: give one of the Formation's repos as ${REPO_FORMS}`, { code: 'bad_repo', exitCode: 2, hint: 'the Formation\'s Repos tab in the Console lists them; leave --repo out for a factory run' });
+  for (const re of [REPO_URL_RE, REPO_SSH_RE]) {
+    const url = re.exec(raw);
+    if (url && url[2] && url[2] !== '.' && url[2] !== '..' && url[2].replace(/\.git$/i, '')) return `${url[1]}/${url[2].replace(/\.git$/i, '')}`;
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/|^[^/\s]+@[^/\s]+:|^(?:www\.)?github\.com(?:\/|$)/i.test(raw)) throw notAForm(); // a URL, but not one of the forms
+  if (/^(?:\/|\.{1,2}(?:\/|$)|~)|\\|^[A-Za-z]:/.test(raw)) throw local();
+  const m = REPO_RE.exec(raw);
+  if (!m || m[2] === '.' || m[2] === '..') {
+    if (raw.includes('/') || existsSync(raw)) throw local();
+    throw notAForm();
+  }
+  if (existsSync(raw)) { // owner/name that is also a folder here: it is the repo the person means, but say how to name it unmistakably
+    throw new OrbitError(`--repo ${raw} is also the name of a folder here: with --formation, --repo names one of the Formation's repos on GitHub, never a folder. Give it as https://github.com/${raw}, or run orbit send from another folder`, { code: 'bad_repo', exitCode: 2 });
+  }
+  return raw;
+}
+/** createTask { formation }'s refusals (56.7, sendToFormation's checks) in plain words: code → (name, details, repo) → [words, hint]. */
+export const FORMATION_WORDS = Object.freeze({
+  not_found: (name) => [`there's no Formation called "${name}" that you can send to in this station`, 'the Console lists your Formations (Formations); a person Formation takes work from its owner only'],
+  formation_archived: (name) => [`the Formation "${name}" is archived: it takes no new work`, 'send to another Formation, or ask its managers'],
+  not_allowed: (name) => [`you may not send work to the Formation "${name}": a station Formation takes work from its managers and anyone allowed to send tasks (task.send); a person Formation from its owner`, 'ask an admin of your organisation'],
+  no_map: (name, d) => [Array.isArray(d.roles) && d.roles.length
+    ? `the Formation "${name}" can't take work yet: no member holds the role${d.roles.length === 1 ? '' : 's'} ${d.roles.join(', ')}`
+    : `the Formation "${name}" can't take work yet: it has no map`, 'its managers finish it in the Console (Formations): a map, and a member for every role on it'],
+  bad_repo: (name, _d, repo) => [`${repo ?? 'that repo'} isn't one of the Formation "${name}"'s repos (or it is being removed)`, "the Formation's Repos tab in the Console lists them; leave --repo out for a factory run"],
+  not_attached_everywhere: (name, d, repo) => [`${repo ?? 'that repo'} isn't attached to every member of the Formation "${name}" yet${Array.isArray(d.waiting) && d.waiting.length ? `: still waiting for ${d.waiting.join(', ')}` : ''}`, "the station's owner attaches it (Settings → Repos); send again once it is, or leave --repo out"],
+  too_many_open: () => ['you have as many open tasks and runs as a person may have (each run counts as one)', 'close or cancel one first'],
+});
+/** A createTask refusal of a Formation send → an OrbitError in plain words (exit 1), or the error as it came. */
+function formationRefusal(e, { name, repo, space }) {
+  if (!(e instanceof McError)) return e;
+  const d = (e.body && typeof e.body === 'object' ? e.body.error?.details : null) ?? {};
+  if (e.status === 400 && ['bad_transport', 'bad_request'].includes(e.code) && /transport|kind must be|norepo|ownrepo/i.test(e.message)) {
+    return new OrbitError('this station\'s Mission Control takes no Formation sends: it runs a contract below 0.20.0', { code: 'mc_too_old', exitCode: 1, hint: 'Formations come with Mission Control 0.20.0; send to an Orbiter meanwhile (orbit send <orbiterId> …)' });
+  }
+  const spaceWords = e.code === 'not_found' && !/space/i.test(e.message) ? null : spaceRefusal(e, { space });
+  if (spaceWords) return spaceWords;
+  const words = FORMATION_WORDS[e.code];
+  if (!words) return e;
+  const [msg, hint] = words(name, d, repo);
+  return new OrbitError(`${msg} [${e.code}]`, { code: e.code, exitCode: 1, hint });
+}
+/** The usage checks of a Formation send, before any call (the seat file is read, nothing is asked). → { name, repo, title, brief }. */
+function formationInput(args) {
+  const usage = (m) => new OrbitError(`${m}\nusage: ${FORMATION_USAGE}`, { exitCode: 2 });
+  if (args.formation === true || String(args.formation).trim() === '') throw usage('--formation needs the Formation\'s name');
+  const name = String(args.formation).trim();
+  if (cps(name) > FORMATION_NAME_MAX) throw usage(`a Formation's name is at most ${FORMATION_NAME_MAX} characters`);
+  if (args._.length) throw usage(`--formation names no Orbiter (${args._[0]}): the Formation's map decides who works on it`);
+  for (const flag of ['project', 'subject', 'after', 'touches', 'mode']) {
+    if (args[flag] !== undefined) throw usage(`--${flag} isn't for a Formation send: the Formation's map decides the work${flag === 'project' || flag === 'subject' ? ' (--repo names one of its repos)' : ''}`);
+  }
+  // t-0830: what a Formation send would otherwise ignore is refused, as --touches is
+  const ignored = { line: 'a run\'s branch is Mission Control\'s (with --repo, its members work on the repo\'s branch for the run)', 'review-by': 'the Formation\'s gates and its managers decide who approves', 'install-cmd': 'the Formation\'s roles say how its members build and test', 'test-cmd': 'the Formation\'s roles say how its members build and test' };
+  for (const [flag, why] of Object.entries(ignored)) if (args[flag] !== undefined) throw usage(`--${flag} isn't for a Formation send: ${why}`);
+  if (args.brief !== undefined && args['brief-file'] !== undefined) throw usage('give the brief once: --brief-file or --brief, not both');
+  if (args.resume !== undefined) throw usage('--resume finishes an interrupted Orbiter send; a Formation send uploads nothing');
+  const repo = args.repo === undefined ? null : formationRepoOf(args.repo);
+  const title = args.title && args.title !== true ? String(args.title).trim() : '';
+  if (!title) throw usage('missing --title');
+  if (cps(title) > RUN_TITLE_MAX) throw new OrbitError(`title is ${cps(title)} characters; the limit is ${RUN_TITLE_MAX}`, { exitCode: 2 });
+  let brief;
+  if (args['brief-file'] && args['brief-file'] !== true) brief = readFileSync(String(args['brief-file']), 'utf8');
+  else if (args.brief && args.brief !== true) brief = String(args.brief);
+  else brief = title;
+  if (!brief.trim()) throw usage('the brief is empty');
+  if (cps(brief) > BRIEF_MAX) throw new OrbitError(`brief is ${cps(brief)} characters; the limit is 20,000`, { exitCode: 2 });
+  return { name, repo, title, brief };
+}
+/** orbit send --formation: createTask { formation } → the run id and "intake". */
+async function sendFormation({ args, space, say }) {
+  const { name, repo, title, brief } = formationInput(args);
+  const seat = await completeSeat(requireSeat());
+  const mc = seatClient(seat);
+  let created;
+  try {
+    created = await mc.call('createTask', { formation: { name, ...(repo && { repo }) }, title, brief, ...(space !== undefined && { spaceId: space }) });
+  } catch (e) { throw formationRefusal(e, { name, repo, space }); }
+  if (!created?.runId) throw new OrbitError('Mission Control answered the Formation send without a run: it speaks a contract below 0.20.0', { code: 'mc_too_old', exitCode: 1, hint: 'Formations come with Mission Control 0.20.0; send to an Orbiter meanwhile (orbit send <orbiterId> …)' });
+  const state = created.state ?? 'intake';
+  if (args.json) { console.log(JSON.stringify({ runId: created.runId, state, formation: name, title, stationId: seat.stationId, spaceId: space ?? null, repo })); return 0; }
+  say(`run ${created.runId} sent to the Formation "${name}": "${title}" (${state})`);
+  if (space !== undefined) say(`station (space): ${space}`);
+  if (repo) say(`repo: ${repo}`);
+  say(`runId: ${created.runId}`);
+  say(`state: ${state}`);
+  say('next: its orchestrator takes it in. Its gates and questions come to your inbox (orbit inbox), and the result to your Desk.');
+  return 0;
+}
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help'], aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
@@ -302,6 +433,7 @@ export async function run(argv) {
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
   if (args.space !== undefined && args.resume) throw new OrbitError('--space is for a new send: a resumed task keeps the station it was sent to', { exitCode: 2 });
   const space = args.space !== undefined ? String(args.space).trim() : undefined;
+  if (args.formation !== undefined) return sendFormation({ args, space, say }); // §56.9: its usage checks come before the seat's first call
   const seat = await completeSeat(requireSeat()); // a seat enrolled while whoami was down has no station yet
   const mc = seatClient(seat);
   if (args.resume && args.resume !== true) return resume({ args, seat, mc, say });

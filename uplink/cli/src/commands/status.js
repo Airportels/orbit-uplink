@@ -6,9 +6,10 @@
 // Each state is the one people read (§41 G6, M38.13: orbiters.js liveState), not the seat's: on a claimed or working task, working.
 // §42 U7 (0.13.6): --hook only reports. It never updates (`--no-update` is still accepted and changes nothing); the Update line
 // names `orbit update` with the 10-minute timeout Claude Code needs for it (U25).
+// §57.4 (v0.19.0): a ground seat's heartbeat carries this computer's name as `machine` (heartbeatBody); none when it has none.
 import { writeSync } from 'node:fs';
 import { parseArgs } from '../args.js';
-import { readSeat, readConfig, readPerson, orbitHome } from '../store.js';
+import { readSeat, readConfig, readPerson, orbitHome, isGroundSeat } from '../store.js';
 import { completeSeat } from './seat.js';
 import { liveState } from './orbiters.js';
 import { seatClient, personClient, mcBaseUrl } from '../mc.js';
@@ -17,6 +18,10 @@ import { UPLINK_VERSION, CONTRACT_VERSION, compareVersions } from '../version.js
 import { McError } from '../errors.js';
 import { isWindows } from '../platform.js';
 import { readBinding, claudeSessionId } from '../session.js';
+import { machineName } from '../machine.js';
+import { startStep } from '../statusline-step.js';
+/** t-0777: the most a ground seat's status waits for the computer's name (macOS scutil), inside the hook's 1.5 seconds. */
+export const MACHINE_MS = 500;
 
 export const RULES_STUB = [
   'Orbit rules (ground seat):',
@@ -26,6 +31,12 @@ export const RULES_STUB = [
   '- Never print or commit a seat key or token; Orbit never pushes to your own origin; never delete a remote branch.',
   '- Report in Did / State / Need / Next.',
 ];
+
+/**
+ * §57.4 (v0.19.0): the session's path to this device's usage, in a ground seat's start block (after the rules): where no status line
+ * runs (`claude -p`, the desktop app), a session that has the desktop app's usage tool reports the plan's limits with `orbit usage`.
+ */
+export const USAGE_RULE = "- Usage: if this session has the Claude app's usage tool, read the plan's limits now, and again before `orbit send` and `orbit pull`, then run `orbit usage --five-hour <the 5-hour figure, 0-1> --usage <the all-models weekly figure, 0-1>` (with `--five-hour-resets` and `--weekly-resets`, ISO times, when the tool gives them). Never guess a figure or reuse one across a reset; without the tool, send nothing.";
 
 const PENDING_MINE = ['ready', 'claimed', 'working'];
 const PENDING_REPORTS = ['delivered', 'blocked'];
@@ -61,6 +72,18 @@ export function orbitersLine(rows) {
   return `Your Orbiters: ${shown.join(' · ')}${rows.length > 5 ? ` · +${rows.length - 5} more (orbit orbiters)` : ''}`;
 }
 
+/**
+ * §57.4 (v0.19.0): status' heartbeat. A ground seat sends this computer's name as `machine` (machine.js), and none when it has none;
+ * an Orbiter's seat never does. A Mission Control before 0.19.0 ignores `machine` (§57.1), so the answer is the same there.
+ */
+export function heartbeatBody(seat, name, { askName = machineName } = {}) {
+  const body = { uplinkVersion: UPLINK_VERSION, state: 'idle' };
+  if (!isGroundSeat(seat)) return body; // t-0777: an Orbiter's status never asks the computer's name (scutil)
+  const n = name === undefined ? askName({ timeoutMs: MACHINE_MS }) : name;
+  if (typeof n === 'string' && n) body.machine = n;
+  return body;
+}
+
 // §52.7: `session: false` sends the calls without `session` (orbit session start --hook: its start call must reach a new Claude session
 // first, or a /clear's identity can't move to it); `sessionLines` go in the block before the rules.
 export async function collectStatus({ timeoutMs = 1500, hook = false, session } = {}) {
@@ -88,7 +111,7 @@ export async function collectStatus({ timeoutMs = 1500, hook = false, session } 
     return out;
   }
   const [hb, mine, reports, done, sending, waiting, held] = await Promise.allSettled([
-    mc.call('heartbeat', { uplinkVersion: UPLINK_VERSION, state: 'idle' }),
+    mc.call('heartbeat', heartbeatBody(seat)),
     mc.call('listTasks', { assignedTo: 'me', states: PENDING_MINE }, { session }),
     mc.call('listTasks', { createdBy: 'me', states: PENDING_REPORTS }, { session }),
     seat.stationId ? null : completeSeat(seat, { timeoutMs }), // enrolled while whoami was down: fill the station in now
@@ -175,6 +198,7 @@ export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
   if (s.errors.length && (s.heartbeat || s.update.kind === 'stop')) lines.push(`Note: ${s.errors[0]}`);
   lines.push(...sessionLines); // §52.7: the start block's session line and what follows it
   if (hook) lines.push(...RULES_STUB);
+  if (hook && isGroundSeat(s.seat)) lines.push(USAGE_RULE); // §57.4
   return lines.join('\n');
 }
 
@@ -196,6 +220,10 @@ export async function run(argv) {
   }
   // the block goes out synchronously (§42 U7: --hook only reports; no update runs after it)
   writeSync(1, formatBlock(s, { hook }) + '\n');
-  if (hook) return 0;
+  if (hook) {
+    const line = startStep(); // §57.4 (t-0777): a device already set up gets the status line once, after the block
+    if (line) writeSync(1, `${line}\n`);
+    return 0;
+  }
   return s.seat && !s.errors.length ? 0 : 1;
 }

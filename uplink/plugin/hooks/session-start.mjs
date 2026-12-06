@@ -15,12 +15,53 @@
 // its start time (tab.mjs; neither when the walk can't tell), by which it
 // keeps the tab's last Claude session id for a /clear or a fork. An older CLI (the plugin and the CLI update separately) keeps
 // `status --hook --no-update`, its stdin ignored as before. The modes and "never fails the session" hold for both.
+// §57.4 (v0.19.0): after the block, one line, once, in the first session after setup's statusline step changed Claude Code's settings
+// (statusline.json's notice is "due" in Orbit's folder, $ORBIT_HOME or ~/.orbit): STATUSLINE_NOTICE. It is marked "shown" under the
+// settings lock the CLI takes (statusline.lock: an exclusive create, no wait; t-0804), so two sessions starting at once say it once and
+// an `orbit statusline off` at that moment isn't lost. A record the CLI left unfinished isn't due: the CLI's start step finishes it.
+// Any failure prints nothing.
 import { spawn } from 'node:child_process';
-import { constants } from 'node:os';
+import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { constants, homedir } from 'node:os';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { cliIncomplete, cliVersionOf, cmpVersions, findCli, incompleteLine, newerLine, NO_CLI_LINE, olderLine, pluginVersion, printedNothingLine } from './find-cli.mjs';
 import { claudeProcessId } from './tab.mjs';
+import { takeLock } from './lock.mjs';
+
+/** §57.4: the start block's one line after setup's statusline step, shown once. */
+export const STATUSLINE_NOTICE = "Orbit now reads this device's Claude usage through Claude Code's status line; `orbit statusline off` turns it off.";
+
+/**
+ * §57.4: STATUSLINE_NOTICE when it is due, marking it shown; else null. Under the settings lock (statusline.lock, no wait), the
+ * record re-read inside it and the hook's own two keys (notice, noticeShownAt) merged into that read. Never throws.
+ */
+export function statuslineNotice(env = process.env) {
+  let unlock = null;
+  try {
+    const home = env.ORBIT_HOME || join(homedir(), '.orbit');
+    const p = join(home, 'statusline.json');
+    const read = () => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } };
+    const due = (st) => !!st && typeof st === 'object' && st.notice === 'due' && st.on !== false && !st.unfinished;
+    if (!due(read())) return null;
+    unlock = takeLock(join(home, 'statusline.lock'));
+    if (!unlock) return null; // another session says it, or the CLI is changing the record
+    const fresh = read();
+    if (!due(fresh)) return null;
+    const hold = Number(env.ORBIT_TEST_NOTICE_HOLD_MS); // a test's seam: a run of the CLI's between this read and the write below
+    if (hold > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(hold, 10_000));
+    const tmp = `${p}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ ...fresh, notice: 'shown', noticeShownAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch {}
+    renameSync(tmp, p);
+    return STATUSLINE_NOTICE;
+  } catch {
+    return null;
+  } finally {
+    if (unlock) unlock();
+  }
+}
 
 /** §52.7: the CLI version that has `orbit session start --hook`. */
 export const SESSION_START_MIN = '0.15.0';
@@ -125,6 +166,8 @@ if (!found.js && !found.bin) {
     if (done) return;
     done = true;
     if (!printed) process.stdout.write(`${printedNothingLine(rc)}\n`);
+    const notice = statuslineNotice(); // §57.4: once, after the block
+    if (notice) process.stdout.write(`${notice}\n`);
     process.exitCode = 0;
   };
   let child;

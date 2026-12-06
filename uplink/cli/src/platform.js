@@ -534,3 +534,150 @@ export function shownPath(p, home, o = {}) {
   if (c.win || !home) return p;
   return p === home ? '~' : p.startsWith(`${home}/`) ? `~/${p.slice(home.length + 1)}` : p;
 }
+
+/** §57.4 (t-0777): a word Git Bash and PowerShell both read as one plain word, unquoted: no space, quote, `$`, backtick or other shell sign. */
+const PLAIN_WORD = /^[A-Za-z0-9_./:@+\-]+$/;
+/** A word both shells read inside double quotes as it is (no `"`, `$`, backtick or `%`), else null. */
+const quotedWord = (w) => (/["$`%\r\n]/.test(w) ? null : PLAIN_WORD.test(w) ? w : `"${w}"`);
+/** A Windows path written with forward slashes (Claude Code's status-line documentation: Git Bash eats unquoted backslashes). */
+export const forwardSlashes = (p) => String(p).replace(/\\/g, '/');
+
+/**
+ * §57.4 (v0.19.0; t-0777 for Windows): the command Claude Code runs as the person's status line, Orbit's `statusline`.
+ * - POSIX (Claude Code runs it with /bin/sh): the installed orbit (`binDir`/orbit when setup's cli step named its folder, else
+ *   sessionOrbit's file) in single quotes.
+ * - win32: Claude Code runs it through Git Bash when that is installed, else PowerShell (never cmd.exe), so the form is one both run:
+ *   forward slashes, and a first word without quotes (PowerShell reads a line that starts with a quoted string as an expression). The
+ *   installed orbit runs as node and its orbit.js (W6b): `node <orbit.js> statusline` when a node is on PATH (the plugin's own hook
+ *   line, `node "…/session-start.mjs"`, relies on the same); this node's own path as the first word when no node is on PATH and that
+ *   path is a plain word; orbit.js in double quotes when it has a space. When neither can be written so (node off PATH at a path with
+ *   a space, such as C:/Program Files/nodejs, or a path with a `$`, a quote or a `%`), `orbit.cmd statusline` (WIN_FALLBACK): npm's
+ *   orbit.cmd shim, which Git Bash and PowerShell both run (PowerShell's default policy refuses orbit.ps1).
+ * - No installed orbit found: `orbit statusline` (PATH's) on POSIX, WIN_FALLBACK on win32. → the command string.
+ */
+/**
+ * §57.4 (t-0804): the win32 fallback names npm's orbit.cmd: Git Bash runs a .cmd, and Windows PowerShell's default execution policy
+ * (Restricted on a client) refuses the orbit.ps1 shim a bare `orbit` would find first.
+ */
+export const WIN_FALLBACK = 'orbit.cmd statusline';
+export function statuslineCommand({ binDir } = {}, o = {}) {
+  const c = ctx(o);
+  if (c.win) {
+    const js = binDir ? layout(binDir, c).orbitJs : sessionOrbit(c)?.file;
+    if (!js || !/\.js$/i.test(js)) return WIN_FALLBACK;
+    const jsWord = quotedWord(forwardSlashes(js));
+    const nodeOnPath = which('node', c);
+    const nodeWord = nodeOnPath ? 'node' : PLAIN_WORD.test(forwardSlashes(c.execPath)) ? forwardSlashes(c.execPath) : null;
+    if (!jsWord || !nodeWord) return WIN_FALLBACK;
+    return `${nodeWord} ${jsWord} statusline`;
+  }
+  const file = binDir ? c.path.join(binDir, 'orbit') : sessionOrbit(c)?.file;
+  if (!file) return 'orbit statusline';
+  return `'${file.replace(/'/g, "'\\''")}' statusline`;
+}
+
+/**
+ * §57.4 (t-0804): the file an Orbit status-line command names, as statuslineCommand writes them: `'<orbit>' statusline` (POSIX),
+ * `<node> <orbit.js> statusline` or `<node> "<orbit.js>" statusline` (win32), or an unquoted absolute path. → the path, or null when
+ * it names none (`orbit statusline`, `orbit.cmd statusline`: PATH's) or isn't one of these. Pure.
+ */
+export function commandTarget(cmd) {
+  if (typeof cmd !== 'string') return null;
+  let m = /^'((?:[^']|'\\'')*)'\s+statusline\s*$/.exec(cmd);
+  if (m) return m[1].replace(/'\\''/g, "'");
+  m = /^\S+\s+(?:"([^"]+\.js)"|(\S+\.js))\s+statusline\s*$/i.exec(cmd);
+  if (m) return m[1] ?? m[2];
+  m = /^((?:\/|[A-Za-z]:[\\/])\S+)\s+statusline\s*$/.exec(cmd);
+  return m ? m[1] : null;
+}
+
+/**
+ * §57.4 (t-0811): the node an Orbit status-line command names as its first word (`<node> <orbit.js> statusline`, win32), when that is
+ * a path (`C:/nodejs/node.exe`, `/usr/bin/node`). → the path, or null: a bare `node` (PATH's) is never one. Pure.
+ */
+export function commandNode(cmd) {
+  if (typeof cmd !== 'string') return null;
+  const m = /^(\S+)\s+(?:"[^"]+\.js"|\S+\.js)\s+statusline\s*$/i.exec(cmd);
+  return m && /^(?:\/|[A-Za-z]:[\\/])/.test(m[1]) ? m[1] : null;
+}
+
+/**
+ * §57.4 (t-0804, t-0811): is an Orbit status-line command gone: the file it names (commandTarget), or the node it names as its first
+ * word (commandNode), no longer a file? A command that names neither (PATH's orbit, a bare `node`) never is. File checks only.
+ */
+export function commandFileGone(cmd, o = {}) {
+  const c = ctx(o);
+  return [commandTarget(cmd), commandNode(cmd)].some((f) => !!f && !c.isFile(f));
+}
+
+/** Claude Code's names for a Git Bash it accepts in CLAUDE_CODE_GIT_BASH_PATH. */
+const GIT_BASH_NAMES = new Set(['bash.exe', 'sh.exe', 'bash', 'sh']);
+/**
+ * §57.4 (t-0777; t-0804 for scoop): Git Bash's bash.exe on Windows, found as Claude Code's documentation says: CLAUDE_CODE_GIT_BASH_PATH
+ * when it names an existing bash.exe, sh.exe, bash or sh (else it is ignored, "as if it were unset"); then, as its auto-detection
+ * (which the documentation doesn't describe) can be mirrored without a slow call, Git for Windows' own bin\bash.exe beside the git.exe
+ * on PATH (…\Git\cmd, …\Git\bin or …\Git\mingw64\bin), then %ProgramFiles%\Git\bin\bash.exe,
+ * %LOCALAPPDATA%\Programs\Git\bin\bash.exe and scoop's %USERPROFILE%\scoop\apps\git\current\bin\bash.exe. Only file checks: the
+ * status line runs on every refresh. → { file, how } (how: "CLAUDE_CODE_GIT_BASH_PATH", "beside git on PATH", "Program Files",
+ * "LOCALAPPDATA", "scoop"), or null (not win32 too).
+ */
+export function gitBashFound(o = {}) {
+  const c = ctx(o);
+  if (!c.win) return null;
+  const set = envOf(c.env, 'CLAUDE_CODE_GIT_BASH_PATH');
+  if (set && GIT_BASH_NAMES.has(win32.basename(set).toLowerCase()) && c.isFile(set)) return { file: set, how: 'CLAUDE_CODE_GIT_BASH_PATH' };
+  const roots = [];
+  const git = which('git', c);
+  if (git && /\.exe$/i.test(git)) {
+    const dir = win32.dirname(git);
+    const up = win32.basename(dir).toLowerCase();
+    if (up === 'cmd' || up === 'bin') roots.push({ root: win32.dirname(dir), how: 'beside git on PATH' });
+    if (up === 'bin' && win32.basename(win32.dirname(dir)).toLowerCase() === 'mingw64') roots.push({ root: win32.dirname(win32.dirname(dir)), how: 'beside git on PATH' });
+  }
+  const pf = programFilesOf(c.env);
+  if (pf) roots.push({ root: win32.join(pf, 'Git'), how: 'Program Files' });
+  if (envOf(c.env, 'LOCALAPPDATA')) roots.push({ root: win32.join(envOf(c.env, 'LOCALAPPDATA'), 'Programs', 'Git'), how: 'LOCALAPPDATA' });
+  if (envOf(c.env, 'USERPROFILE')) roots.push({ root: win32.join(envOf(c.env, 'USERPROFILE'), 'scoop', 'apps', 'git', 'current'), how: 'scoop' });
+  for (const { root, how } of roots) {
+    const bash = win32.join(root, 'bin', 'bash.exe');
+    if (c.isFile(bash)) return { file: bash, how };
+  }
+  return null;
+}
+/** gitBashFound's file, or null. */
+export function gitBash(o = {}) {
+  return gitBashFound(o)?.file ?? null;
+}
+
+/**
+ * §57.4 (t-0777): how a command line the person wrote (their own status line, kept by Orbit) runs: through the shell Claude Code itself
+ * would use, never Node's `shell` option (W6). POSIX: `/bin/sh -c <line>`. win32: Git Bash's `bash.exe -c <line>` when gitBash()
+ * finds it, else Windows PowerShell (by its absolute path, N9) `-NoProfile -Command <line>`; never cmd.exe. → { file, args, shell, how }
+ * (how: where the shell was found, for `orbit statusline status`).
+ */
+export function keptShell(line, o = {}) {
+  const c = ctx(o);
+  if (!c.win) return { file: '/bin/sh', args: ['-c', line], shell: 'sh', how: '/bin/sh' };
+  const bash = gitBashFound(o);
+  if (bash) return { file: bash.file, args: ['-c', line], shell: 'git-bash', how: bash.how };
+  return { file: powershellExe(o), args: ['-NoProfile', '-Command', line], shell: 'powershell', how: 'no Git Bash found' };
+}
+
+/**
+ * §57.4 (t-0777): end a process and its children, at once and synchronously (it runs from an exit handler). POSIX: the process group
+ * (the child was spawned detached, so it leads one), SIGKILL. win32: taskkill /T /F by its absolute path (%SystemRoot%\System32).
+ * Never throws.
+ */
+export function killTree(pid, o = {}) {
+  const c = ctx(o);
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    if (c.win) {
+      const root = envOf(c.env, 'SYSTEMROOT') || 'C:\\Windows';
+      c.run(win32.join(root, 'System32', 'taskkill.exe'), ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2000 });
+      return;
+    }
+    const kill = o.kill ?? process.kill;
+    try { kill(-pid, 'SIGKILL'); } catch { kill(pid, 'SIGKILL'); }
+  } catch { /* gone */ }
+}

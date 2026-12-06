@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // orbit: the Uplink CLI (CONTRACT v0.5.2 §8, §14, §15, §16, §18; §20 (v0.8.0); §24 (v0.10.0); §32.1 lines 9 and 12 (v0.12.0); §33.4, §34.3,
 // §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
-// orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer).
+// orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer;
+// §57.4 (v0.19.0): orbit statusline and orbit usage, this device's Claude usage; §56.9 (v0.20.0's Mission Control): orbit send --formation).
 // Node 22, ESM.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +34,8 @@ const COMMANDS = {
   session: () => import('../src/commands/session.js'), // §52.7
   steer: () => import('../src/commands/steer.js'), // §53.4
   cancel: () => import('../src/commands/cancel.js'), // §53.4
+  statusline: () => import('../src/commands/statusline.js'), // §57.4
+  usage: () => import('../src/commands/usage.js'), // §57.4
 };
 
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
@@ -41,7 +44,8 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        set this device up in one go: checks Node 22+, git and npm, installs this CLI (a copy),
                                                        the config, the Google sign-in, the ground seat and its status; safe to run again
                                                        (it repairs what is broken). In Claude Code: /orbit:orbit-setup
-  orbit setup --cli-only [--json]                      brings only this CLI to this copy's version (check, cli, verify). In Claude Code: /orbit:orbit-update
+                                                       It also makes Orbit Claude Code's status line (orbit statusline); --no-statusline skips that
+  orbit setup --cli-only [--json]                      brings only this CLI to this copy's version (check, cli, verify, statusline). In Claude Code: /orbit:orbit-update
   orbit login                                          person Google sign-in (browser); stores ${join(HOME_WORDS, 'person.json')} (Orbit is invite only:
                                                        an admin invites your Google account first)
   orbit seat add --ground [--account <label>]          enrol this device's ground seat
@@ -65,6 +69,10 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit orbiters [--station s] [--json]                the Orbiters you hold: id, name, state, pool, current task; orbit send takes these
                                                        (and your station's own Orbiter, or the web default)
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
+  orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>]
+                                                       send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):
+                                                       its orchestrator takes it in; no Orbiter is named and nothing is uploaded.
+                                                       Prints the run id; its gates, questions and result come to this session
   orbit inbox [--json] [--all] [--fyi]                 my open items first (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
                                                        answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
@@ -88,13 +96,20 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        a Claude Code session; use exits 3 when another active tab holds the name.
                                                        orbit session start --hook is the plugin's start hook's (the block, by identity)
   orbit watch [--timeout <s>] [--json]                 block until a ring for this seat, print it, exit (background command)
-  orbit status [--hook] [--json]                       seat, station, version, pending counts
+  orbit status [--hook] [--json]                       seat, station, version, pending counts (a ground seat also tells Mission Control this computer's name)
+  orbit statusline [off | on | status [--json]]        Claude Code's status line: reads this device's two usage meters (5 hours, the week), sends
+                                                       them for a ground seat when they change, and shows your own status line (kept) or Orbit's;
+                                                       off puts your own back (remembered), on turns it back, status says which
+  orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--json]
+                                                       this device's usage: with flags (0–1, ISO times) save and send it (where no status line
+                                                       runs, as in the desktop app); with none, show what is saved
   orbit update                                         update Uplink now
   orbit heartbeat [--state s] [--doorbell <pr>]        seat heartbeat; orbiters register their doorbell with it
   orbit --version [--check-deps]                       the version; --check-deps exits 1 when the CLI can't load its dependencies
 
 Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json (all 0600); sessions/<Claude session id>.json, this
-Claude Code session's identity (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
+Claude Code session's identity (0600); statusline.json (on or off, your own status line kept), usage.json (the saved usage) and
+usage-send.json (the last send) (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
 A slot key is shown once on the terminal (never stdout unless --key-to-stdout, never in --json, never on disk); paste it into the
 cloud environment's network secret for the Mission Control host (§15.6).
 The device never touches the factory: code travels as git bundles through Mission Control (no gh, no GitHub credential).

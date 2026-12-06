@@ -87,6 +87,11 @@ export function readSeat() {
 export function writeSeat(s) {
   return writeJson('seat.json', s);
 }
+/**
+ * §57.4 (t-0777): is this seat a ground seat (a person's device)? A seat file with no `kind` is one, as `orbit status` reads it,
+ * everywhere: setup's statusline step, `orbit statusline`'s sender, `orbit usage` and status' `machine`.
+ */
+export const isGroundSeat = (seat) => !!seat && typeof seat === 'object' && (seat.kind ?? 'ground') === 'ground';
 export function requireSeat() {
   const s = readSeat();
   if (!s) throw new OrbitError('this device has no seat', { code: 'not_enrolled', hint: 'run: orbit seat add --ground (or, in the cloud, orbit enrol)' });

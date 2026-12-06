@@ -9,7 +9,7 @@ When the person writes in Thai, give every text below in its Thai form (TH); oth
 
 1. **Run exactly** `node "${CLAUDE_PLUGIN_ROOT}/scripts/orbit-setup.mjs" setup --cli-only` with the Bash tool, or the PowerShell tool when Claude Code uses that, with a 10-minute timeout (600000 ms). The command takes no arguments.
 2. **If Claude Code reports that the call moved to the background,** say the update goes on by itself and prints its result when it ends. Never wait for, poll or restart a backgrounded update: a second run would install into the same folder at the same time.
-3. **Show its output as it is.** On a failed step, tell the person the fix it printed, in its own words.
+3. **Show its output as it is.** On a failed step, tell the person the fix it printed, in its own words. The `statusline` step (after `verify`) makes Orbit Claude Code's status line on a ground seat's computer, keeping the person's own status line: when it says `done`, tell the person what changed and that `orbit statusline off` turns it off (remembered). `skipped` says why; nothing to fix.
 4. **Never:**
    - run a fix yourself;
    - run PATH's `orbit` (`orbit update`, `orbit setup`), `npm`, `claude plugin …` or `sudo`;

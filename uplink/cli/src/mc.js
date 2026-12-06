@@ -9,7 +9,7 @@
 // most three calls, never a loop. listTasks answers { tasks, session } with `session` and a bare array without (t-0416's pin): the
 // callers always get the array.
 import { McError, OrbitError } from './errors.js';
-import { readConfig, readSeat } from './store.js';
+import { readConfig, readSeat, isGroundSeat } from './store.js';
 import { SESSION_CALLS, PERSON_SESSION_CALLS, sessionIn, applySessionOut, dropBinding, writeBinding, OTHER_SEAT_LINE } from './session.js';
 
 export function mcBaseUrl(config = readConfig()) {
@@ -51,7 +51,7 @@ function sessionFor(fn, body, { seatKind, session } = {}) {
   if (PERSON_SESSION_CALLS.includes(fn)) {
     let seat = null;
     try { seat = readSeat(); } catch { seat = null; }
-    if (!seat || (seat.kind && seat.kind !== 'ground')) return null;
+    if (!isGroundSeat(seat)) return null; // t-0804: the one test of a ground seat (store.js)
     if (body?.stationId && seat.stationId && body.stationId !== seat.stationId) return null;
     const s = sessionIn();
     return s.claudeSessionId ? s : null;
@@ -139,7 +139,7 @@ export function seatClient(seat, opts = {}) {
   if (!seat?.seatKey) throw new OrbitError('seat.json has no key', { code: 'not_enrolled', hint: 'run: orbit seat add --ground' });
   return {
     seatId: seat.seatId,
-    call: (fn, body, o = {}) => mcCall(fn, body, { token: seat.seatKey, seatKind: seat.kind ?? 'ground', ...opts, ...o }),
+    call: (fn, body, o = {}) => mcCall(fn, body, { token: seat.seatKey, seatKind: isGroundSeat(seat) ? 'ground' : String(seat.kind), ...opts, ...o }),
   };
 }
 

@@ -21,12 +21,20 @@
 // npm's global folder only (no own folder, no PATH line, never a PATH change: W13's words say how), npm runs as node + npm-cli.js,
 // an installed orbit as node + its orbit.js, writability is a real create and remove, and the words are Windows' (W20). POSIX is
 // unchanged (W3).
+// §57.4 (v0.19.0): a seventh step, `statusline`, after the seat step (and a fourth on --cli-only, after verify): Orbit becomes
+// Claude Code's status-line command in the person's user settings (statusline-settings.js), keeping a status line already there.
+// Only on a computer whose seat is a ground seat (otherwise `skipped`, with one line why). `--no-statusline` skips it this once;
+// `orbit statusline off` is remembered, and the step then leaves it off (`skipped`). A file it can't use is left untouched: the step
+// is `skipped` with why, and setup goes on. It never fails. Its note says what changed and how to turn it off; after a change the
+// plugin's start hook says it once in the next session (statusline.json's notice).
 // Tests only (left out of the help): --emulator-user <local-part | address> signs in with the Auth emulator, and ORBIT_SETUP_NPM_CMD
 // replaces the npm pack and npm install pair (update.js installCli): no test ever runs the real global install.
 import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { ensureHome, orbitHome, paths, readConfig, readPerson, readPersonRaw, readSeat, restorePersonRaw, writePerson } from '../store.js';
+import { ensureHome, orbitHome, paths, readConfig, readPerson, readPersonRaw, readSeat, restorePersonRaw, writePerson, isGroundSeat } from '../store.js';
+import { setupStep, STATUSLINE_OFF_HINT } from '../statusline-step.js';
+export { STATUSLINE_OFF_HINT };
 import { getIdToken, UNREACHABLE_WORDS } from '../auth.js';
 import { personClient, mcCall } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
@@ -37,11 +45,11 @@ import { enrolWithToken } from './seat.js';
 import { collectStatus, formatBlock } from './status.js';
 import * as platform from '../platform.js';
 
-export const STEPS = Object.freeze(['check', 'cli', 'config', 'signin', 'seat', 'status']);
-/** §42 U10: --cli-only's steps. */
-export const CLI_ONLY_STEPS = Object.freeze(['check', 'cli', 'verify']);
-const USAGE = 'orbit setup [--station <s>] [--account <label>] [--config <file>] [--json] | orbit setup --cli-only [--json]';
-const OPTIONS = ['station', 'account', 'config', 'json', 'emulator-user', 'cli-only'];
+export const STEPS = Object.freeze(['check', 'cli', 'config', 'signin', 'seat', 'statusline', 'status']);
+/** §42 U10: --cli-only's steps; §57.4: statusline after verify. */
+export const CLI_ONLY_STEPS = Object.freeze(['check', 'cli', 'verify', 'statusline']);
+const USAGE = 'orbit setup [--station <s>] [--account <label>] [--config <file>] [--no-statusline] [--json] | orbit setup --cli-only [--no-statusline] [--json]';
+const OPTIONS = ['station', 'account', 'config', 'json', 'emulator-user', 'cli-only', 'statusline'];
 /** §35.2 step 2: the install's own budget (§42 U20: it lives in update.js now). */
 export { CLI_STEP_MS };
 export const LAST_LINE = 'Start a new Claude Code session to load Orbit.';
@@ -462,7 +470,7 @@ async function seat(args, ctx) {
     if (rec.retiredAt) fail('dead_seat', `this device's seat ${s.seatId} was retired; to enrol a new one, run ${SEAT_FIX}`);
     const theirs = rec.personUid ? rec.personUid !== person.uid : (s.handle ?? null) !== person.handle;
     if (theirs) fail('foreign_seat', `this device's seat ${s.seatId} isn't @${person.handle}'s; to enrol your own in its place, run ${SEAT_FIX}`);
-    if (rec.kind && rec.kind !== 'ground') fail('not_ground', `this device's seat ${s.seatId} is a ${rec.kind} seat, not a ground seat; to enrol a ground seat in its place, run ${SEAT_FIX}`);
+    if (!isGroundSeat(rec)) fail('not_ground', `this device's seat ${s.seatId} is a ${rec.kind} seat, not a ground seat; to enrol a ground seat in its place, run ${SEAT_FIX}`);
     if (rec.stationId !== ctx.stationId) fail('other_station', `this device's seat ${s.seatId} is in station ${rec.stationId ?? 'unknown'}, not ${ctx.stationId}; to enrol one in ${ctx.stationId} in its place, run ${SEAT_FIX} --station ${ctx.stationId}`);
     ctx.seatId = s.seatId;
     const account = typeof args.account === 'string' && args.account !== (rec.accountLabel ?? s.accountLabel) ? `; --account ${args.account} noted, not applied (the seat's account is ${rec.accountLabel ?? s.accountLabel ?? 'unset'})` : '';
@@ -528,12 +536,22 @@ export function cliOnlyFix(fix) {
   return s.endsWith('.') ? `${s} Then run /orbit:orbit-update again.` : `${s}, then run /orbit:orbit-update again`;
 }
 
-const RUN = { check, cli, config, signin, seat, status, verify };
+/** §57.4's words for the step's notes. */
+
+/**
+ * §57.4: the statusline step (statusline-step.js' setupStep). → { result: 'done' | 'already' | 'skipped', note }; it never fails.
+ * `ctx.cliBin` (the cli step's folder) names the orbit the settings run (platform.statuslineCommand).
+ */
+export function statusline(args = {}, ctx = {}, o = {}) {
+  return setupStep({ noStatusline: args.statusline === false, orbitCommand: platform.statuslineCommand({ binDir: ctx.cliBin }, o) });
+}
+
+const RUN = { check, cli, config, signin, seat, statusline, status, verify };
 
 /** `o`: platform.js's context for the steps (tests drive a fake Windows PC through it); none in a real run. */
 export async function run(argv, o = {}) {
   const { parseArgs } = await import('../args.js');
-  const args = parseArgs(argv, { booleans: ['json', 'cli-only'] });
+  const args = parseArgs(argv, { booleans: ['json', 'cli-only', 'statusline'] });
   const unknown = Object.keys(args).filter((k) => k !== '_' && !OPTIONS.includes(k));
   const valueless = ['station', 'account', 'config', 'emulator-user'].filter((k) => args[k] === true || args[k] === '');
   if (args._.length || unknown.length || valueless.length) {
@@ -541,9 +559,10 @@ export async function run(argv, o = {}) {
     throw new OrbitError(`${why}\nusage: ${USAGE}`, { exitCode: 2 });
   }
   const cliOnly = Boolean(args['cli-only']);
-  if (cliOnly && Object.keys(args).some((k) => !['_', 'json', 'cli-only'].includes(k))) {
-    throw new OrbitError(`--cli-only takes no option but --json\nusage: ${USAGE}`, { exitCode: 2 }); // §42 U10
+  if (cliOnly && Object.keys(args).some((k) => !['_', 'json', 'cli-only'].includes(k) && !(k === 'statusline' && args.statusline === false))) {
+    throw new OrbitError(`--cli-only takes no option but --json and --no-statusline\nusage: ${USAGE}`, { exitCode: 2 }); // §42 U10; §57.4
   }
+  if (args.statusline === true) throw new OrbitError(`unknown option --statusline (did you mean --no-statusline?)\nusage: ${USAGE}`, { exitCode: 2 });
   const json = Boolean(args.json);
   const ctx = { seatId: null, handle: null, stationId: null, status: null, progress: (line) => process.stderr.write(`${line}\n`) };
   const steps = [];
@@ -570,7 +589,7 @@ export async function run(argv, o = {}) {
     process.stdout.write(`${JSON.stringify(out)}\n`);
     return failed ? 1 : 0;
   }
-  for (const s of steps.filter((x) => x.result === 'skipped')) process.stdout.write(`${s.step}: skipped\n`);
+  for (const s of steps.filter((x) => x.result === 'skipped' && !x.note)) process.stdout.write(`${s.step}: skipped\n`); // after a failure (a step skipped by itself printed its line)
   if (cliOnly) { // §42 U10: no status block, no LAST_LINE
     if (failed) { process.stdout.write(`\nUpdate stopped at ${failed.step}. Fix: ${failed.fix}\n`); return 1; }
     process.stdout.write(`\nOrbit's CLI is now Uplink ${ctx.verified}. Start a new Claude Code session to load it.\n`);
