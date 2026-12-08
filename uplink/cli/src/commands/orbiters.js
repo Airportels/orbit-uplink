@@ -5,6 +5,11 @@
 // Control says, else `idle`; `current` keeps the task's own state. Besides the space's own Orbiter and the web default, these are the
 // ones `orbit send` takes (§41 G1). The station: --station (checked against the person's stations first, before any call), else
 // this device's seat's (the one `orbit send` uses), else the person's first. `--json` prints [{ id, name, state, pool, current }].
+// §54.6 (Uplink 0.21.2, V511): `orbit orbiters update <id>` and `orbit orbiters update --all [--include-spares]` send
+// requestUplinkUpdate (§54.2) for one Orbiter or every Orbiter of the station, the station picked as above. The refusals (<id> and
+// --all together or neither, --include-spares without --all, more than one id) exit 2 with the usage line before any call. Every
+// 200 exits 0: one line per row of `results` in the Console's words (§54.4), and with --all the summary from `counts`; --json prints
+// Mission Control's answer as it came.
 import { parseArgs } from '../args.js';
 import { requirePerson, readSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
@@ -13,10 +18,54 @@ import { OrbitError, McError } from '../errors.js';
 import { stationFor } from './seat.js';
 
 const USAGE = 'orbit orbiters [--station s] [--json]';
+const UPDATE_USAGE = 'orbit orbiters update <id> [--station s] [--json]\n       orbit orbiters update --all [--include-spares] [--station s] [--json]';
 const HINTS = {
   not_registered: 'run: orbit login',
   not_in_station: 'run: orbit login, or name the station with --station',
 };
+/** §54.6's hints for requestUplinkUpdate's refusals (with the list's own). */
+const UPDATE_HINTS = {
+  ...HINTS,
+  not_found: 'run: orbit orbiters (the ids you hold), or ask the station owner',
+  not_owner: 'only the station owner can update every Orbiter; name one with orbit orbiters update <id>',
+  system_orbiter: 'a System Orbiter updates from its service wait (§58.6)',
+};
+/** A Mission Control without the call (older than 0.17.0): the platform's 404 page, not Mission Control's own JSON. */
+const NO_UPDATE_CALL = 'this Mission Control has no update call (it needs 0.17.0)';
+
+/** §54.6: requestUplinkUpdate's outcomes, in the table's order, each row's line (the Console's words, §54.4) and its summary words. */
+export const UPDATE_OUTCOMES = Object.freeze(['queued', 'retried', 'alreadyQueued', 'current', 'tooOld', 'retired', 'spare']);
+const ROW_WORDS = {
+  queued: (r) => `update queued (${r.taskId})`,
+  retried: (r) => `update retried (${r.taskId})`,
+  alreadyQueued: (r) => `update already queued (${r.taskId})`,
+  current: () => 'already current',
+  tooOld: () => 'needs a new session first (below 0.14.1; it updates at its next session start)',
+  retired: () => 'retired, skipped',
+  spare: () => 'spare, skipped (it updates before its first task)',
+};
+const SUMMARY_WORDS = { queued: 'queued', retried: 'retried', alreadyQueued: 'already queued', current: 'already current', tooOld: 'need a new session first', retired: 'retired skipped' };
+
+/** One row of `results` as its line (§54.6). An outcome this Uplink doesn't know is printed as Mission Control named it. Pure. */
+export function updateLine(row) {
+  const words = ROW_WORDS[row?.outcome];
+  return `${row?.seatId}: ${words ? words(row) : row?.outcome}`;
+}
+
+/**
+ * --all's summary from `counts` (§54.6, the Console's 54.4): `<n> Orbiters: ` then each non-zero count in the table's order, joined by
+ * `, `; <n> is the sum of every count. When `spare` isn't 0, a last line for the spares. With no count but spare above 0, the first
+ * line is `<n> Orbiters` alone. → the lines. Pure.
+ */
+export function updateSummary(counts) {
+  const c = counts && typeof counts === 'object' ? counts : {};
+  const num = (v) => (Number.isFinite(v) ? v : 0);
+  const total = Object.values(c).reduce((a, v) => a + num(v), 0);
+  const parts = UPDATE_OUTCOMES.filter((o) => o !== 'spare' && num(c[o]) > 0).map((o) => `${num(c[o])} ${SUMMARY_WORDS[o]}`);
+  const lines = [parts.length ? `${total} Orbiters: ${parts.join(', ')}` : `${total} Orbiters`];
+  if (num(c.spare) > 0) lines.push(`${num(c.spare)} spares skipped: they update before their first task`);
+  return lines;
+}
 
 /** G6's words when the person holds none in `stationId`. */
 export const noneHeld = (stationId) => `no Orbiters held in station ${stationId}: create one in the Console (Orbiter, New Orbiter), or ask an admin to give you one`;
@@ -57,14 +106,59 @@ export function formatOrbiters(rows) {
   return [line(cols.map(([h]) => h)), ...rows.map((r) => line(cols.map(([, f]) => String(f(r) ?? ''))))].join('\n');
 }
 
-export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'help'], aliases: { h: 'help' } });
-  if (args.help) { console.log(`usage: ${USAGE}\n  the Orbiters you hold: id, name, state, pool, current task; orbit send takes these (and your station's own Orbiter, or the web default)`); return 0; }
-  if (args._.length) throw new OrbitError(`orbit orbiters takes no arguments\nusage: ${USAGE}`, { exitCode: 2 });
+/** The station as `orbit orbiters` picks it: --station (checked against the person's stations first, before any call), else this
+ *  device's seat's (orbit send's), else the person's first. */
+function pickStation(args, person, seat) {
+  return args.station ? stationFor(args, person) : seat?.stationId ?? stationFor(args, person);
+}
+
+const usageError = (msg) => new OrbitError(`${msg}\nusage: ${UPDATE_USAGE}`, { code: 'usage', exitCode: 2 });
+
+/** §54.6: `orbit orbiters update <id> | --all [--include-spares]`. `args._` starts with 'update'. */
+async function runUpdate(args) {
+  if (args.help) { console.log(`usage: ${UPDATE_USAGE}\n  asks Mission Control to update an Orbiter's Uplink (one you may update), or every Orbiter of the station (the owner)`); return 0; }
+  // the refusals, before anything is read or sent
+  const ids = args._.slice(1);
+  const all = args.all === true;
+  if (ids.length > 1) throw usageError('orbit orbiters update takes one Orbiter id');
+  if (ids.length && all) throw usageError('name one Orbiter or --all, not both');
+  if (!ids.length && !all) throw usageError('name an Orbiter, or --all for every Orbiter of the station');
+  if (args['include-spares'] !== undefined && !all) throw usageError('--include-spares goes with --all');
   const person = requirePerson();
   const seat = readSeat();
-  // --station is checked against the person's stations before any call; else the seat's (orbit send's); else the person's first
-  const stationId = args.station ? stationFor(args, person) : seat?.stationId ?? stationFor(args, person);
+  const stationId = pickStation(args, person, seat);
+  const body = all ? { stationId, all: true, ...(args['include-spares'] === true && { includeSpares: true }) } : { stationId, seatId: ids[0] };
+  const mc = personClient(await getIdToken());
+  let r;
+  try {
+    r = await mc.call('requestUplinkUpdate', body);
+  } catch (e) {
+    if (e instanceof McError && e.status === 404 && !e.body?.error?.code) e.hint = NO_UPDATE_CALL;
+    else if (e instanceof McError && UPDATE_HINTS[e.code] && !e.hint) e.hint = UPDATE_HINTS[e.code];
+    throw e;
+  }
+  if (args.json) { console.log(JSON.stringify(r)); return 0; }
+  for (const row of Array.isArray(r?.results) ? r.results : []) console.log(updateLine(row));
+  if (all) for (const line of updateSummary(r?.counts)) console.log(line);
+  return 0;
+}
+
+export async function run(argv) {
+  const args = parseArgs(argv, { booleans: ['json', 'help', 'all', 'include-spares'], aliases: { h: 'help' } });
+  if (args._[0] === 'update') return runUpdate(args);
+  if (args.help) {
+    console.log([
+      `usage: ${USAGE}`,
+      '  the Orbiters you hold: id, name, state, pool, current task; orbit send takes these (and your station\'s own Orbiter, or the web default)',
+      `usage: ${UPDATE_USAGE}`,
+      '  update: asks Mission Control to update an Orbiter\'s Uplink (one you may update), or every Orbiter of the station (the owner)',
+    ].join('\n'));
+    return 0;
+  }
+  if (args._.length) throw new OrbitError(`orbit orbiters takes no arguments but update\nusage: ${USAGE}\n       ${UPDATE_USAGE}`, { exitCode: 2 });
+  const person = requirePerson();
+  const seat = readSeat();
+  const stationId = pickStation(args, person, seat);
   if (seat?.handle && seat.handle !== person.handle) {
     console.error(`note: this device's seat is ${seat.handle}'s, so orbit send on this device judges ${seat.handle}'s Orbiters, not these`);
   }

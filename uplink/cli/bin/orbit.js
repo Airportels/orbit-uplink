@@ -68,6 +68,9 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit stations [--json]                              the stations (spaces) you are in: id, name, kind, open tasks
   orbit orbiters [--station s] [--json]                the Orbiters you hold: id, name, state, pool, current task; orbit send takes these
                                                        (and your station's own Orbiter, or the web default)
+  orbit orbiters update <id> [--station s] [--json]   §54.6: ask Mission Control to update that Orbiter's Uplink (one you may update)
+  orbit orbiters update --all [--include-spares] [--station s] [--json]
+                                                       every Orbiter of the station (the owner); spares only with --include-spares
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
   orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>]
                                                        send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):

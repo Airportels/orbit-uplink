@@ -85,6 +85,9 @@ orbit send --resume <taskId> [--repo <path>]          finish an interrupted send
 orbit stations [--json]                               the stations you are in: id, name, kind, open tasks (the id is what --space takes)
 orbit orbiters [--station s] [--json]                 the Orbiters you hold: id, name, state, pool, current task. orbit send takes these,
                                                       your station's own Orbiter, and the web default where your station has none
+orbit orbiters update <id> [--station s] [--json]     ask Mission Control to update that Orbiter's Uplink (one you may update)
+orbit orbiters update --all [--include-spares] [--station s] [--json]
+                                                      every Orbiter of the station (the owner); spares only with --include-spares
 orbit inbox [--json] [--all] [--fyi]                  your open items first (most urgent first), then your tasks, newest first
 orbit answer <itemId> [<optionId | "text">]           answer one of your items; a note on its task, and the seat is rung
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
