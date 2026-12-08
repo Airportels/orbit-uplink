@@ -181,11 +181,14 @@ export function pullFullFromBundle({ repoPath, bundle, taskId, workBranch }) {
   return { branch: local, sha, newCommits };
 }
 
-/** §14.7: without links.base, the cut point is the first first-parent ancestor of work whose message lacks the `Orbit-Task: <taskId>` trailer. */
+/**
+ * §14.7: without links.base, the cut point is the first first-parent ancestor of work whose trailers lack `Orbit-Task: <taskId>`.
+ * Only git's trailer block counts (`%(trailers:only,unfold)`, as Uplink's signatureProblem reads it), never a line in the body.
+ */
 export function cutPointOf(repoPath, workSha, taskId) {
   const re = new RegExp(`^Orbit-Task:\\s*${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm');
   for (const sha of splitLines(git(repoPath, ['rev-list', '--first-parent', workSha])).filter(Boolean)) {
-    if (!re.test(git(repoPath, ['log', '-1', '--format=%B', sha]))) return sha;
+    if (!re.test(git(repoPath, ['log', '-1', '--format=%(trailers:only,unfold)', sha]))) return sha;
   }
   throw new OrbitError(`cannot tell where ${taskId}'s work branch was cut: the final report has no links.base and every commit carries the task trailer`, { code: 'no_base' });
 }
