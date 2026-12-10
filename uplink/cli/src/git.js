@@ -56,3 +56,43 @@ export function currentBranch(dir) {
 export function isClean(dir) {
   return (git(dir, ['status', '--porcelain', '--untracked-files=no']) ?? '') === '';
 }
+
+// §60.8 (Uplink 0.21.7): `orbit send --to-repo` inside a clone of the target repo, and `orbit pull` on a repo task.
+const GH_PART = '[A-Za-z0-9._-]{1,100}';
+const GH_REMOTE_RES = [
+  new RegExp(`^https://(?:[^@/]+@)?github\\.com/(${GH_PART})/(${GH_PART}?)(?:\\.git)?/?$`, 'i'), // HTTPS, user info dropped
+  new RegExp(`^(?:ssh://)?git@github\\.com[:/](${GH_PART})/(${GH_PART}?)(?:\\.git)?/?$`, 'i'), // SSH: git@github.com:Owner/name.git, ssh://git@github.com/Owner/name
+];
+/** A GitHub remote URL (HTTPS or SSH) → "Owner/name" as written there; any other URL (another host, a local path) → null. */
+export function githubRepoOf(url) {
+  const s = typeof url === 'string' ? url.trim() : '';
+  for (const re of GH_REMOTE_RES) {
+    const m = re.exec(s);
+    const name = m?.[2]?.replace(/\.git$/i, '');
+    if (m && name && name !== '.' && name !== '..' && m[1] !== '.' && m[1] !== '..') return `${m[1]}/${name}`;
+  }
+  return null;
+}
+/** Two Owner/name repos are the same without regard to case (§51.1). */
+export const sameRepo = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+/**
+ * The GitHub repo `origin` names in the clone at `dir` ("Owner/name"), else null (no origin, or not GitHub). t-1256 (S1): read as
+ * written in the config, never through `git remote get-url`, which applies url.<base>.insteadOf: a mirror or proxy rewrite of
+ * github.com would hide which repo the clone is, and the clone checks would fail open. Fetches still go through `origin`. Its first
+ * URL, the one `git remote` uses; GIT_CONFIG (git config's own --file) is dropped so it never stands in for the clone's config.
+ */
+export function originRepo(dir) {
+  const urls = git(dir, ['config', '--get-all', 'remote.origin.url'], { allowFail: true, env: { GIT_CONFIG: undefined } });
+  // t-1262 (S1): the written URL decides when it names GitHub (a mirror rewrite stays caught); a shorthand that isn't a GitHub URL
+  // (gh:Owner/name under url.https://github.com/.insteadOf gh:) falls back to git's own expansion of it
+  return githubRepoOf(splitLines(urls ?? '')[0]) ?? githubRepoOf(git(dir, ['remote', 'get-url', 'origin'], { allowFail: true }));
+}
+/**
+ * The commits on HEAD that no `origin/*` ref holds (§60.8): read from this clone's own refs, never fetched. A detached HEAD is
+ * read the same way. → { count, detached }; count 0 on an unborn HEAD.
+ */
+export function unpushedOnHead(dir) {
+  if (git(dir, ['rev-parse', '--verify', '-q', 'HEAD^{commit}'], { allowFail: true }) === null) return { count: 0, detached: false };
+  const count = Number(git(dir, ['rev-list', '--count', 'HEAD', '--not', '--remotes=origin']) || 0);
+  return { count, detached: currentBranch(dir) === null };
+}

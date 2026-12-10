@@ -3,6 +3,7 @@
 //            [--space <spaceId>] [--review-by x] [--json]
 // orbit send --resume <taskId> [--repo <path>] [--json]
 // orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
+// orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
 // orbit send --help
 // §32.1 line 9 (v0.12.0, the manager's R1): `--space <spaceId>` names the station (a space, §25) the task lives in: createTask takes
 // `spaceId` (§25.3), and without it Mission Control files the task in the sender's personal space. Its refusals read: 404 "you
@@ -36,17 +37,24 @@
 // any call (t-0830: what a Formation send would otherwise ignore). createTask's session (§52.3) makes the
 // sending session the run's ownerSession, so its items and the result ring this session. The refusals read in plain words
 // (FORMATION_WORDS); with --space, its 404 and station_archived read as a normal send's.
+// §60.8 (Uplink 0.21.7, Mission Control 0.21.7): `--to-repo [Owner/name]` sends the work to the Orbiter's attached repo, not the
+// Factory: createTask { repo } (null with no name: the Orbiter's setting picks), no transport, nothing built or uploaded. `--after`
+// (one of your own repo tasks on the same repo) or `--line` (the repo branch to start from) may come with it, never both. Inside a
+// clone whose origin is the named repo (HTTPS or SSH, without regard to case), commits on HEAD that no origin/* ref holds (a
+// detached HEAD's too) are refused before any call: the Orbiter starts from the repo on GitHub and would never see them. Anywhere
+// else the brief goes alone. The answer's target is printed ("Goes to Owner/name (branch …)"). A Factory send to a repo_only
+// Orbiter (409 repo_only) gets a hint naming --to-repo (errors.js workTargetHint).
 import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readPerson } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, workTargetHint } from '../errors.js';
 import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
 import { resolveSendRefs, lineFor } from '../repo.js';
 import { putBundle } from '../bundle.js';
-import { isGitRepo, repoRoot, isClean } from '../git.js';
+import { isGitRepo, repoRoot, isClean, originRepo, sameRepo, unpushedOnHead, githubRepoOf } from '../git.js';
 import { completeSeat } from './seat.js';
 
 const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
@@ -67,6 +75,10 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --space <id>          the station (a space) the task lives in (default: your own; see orbit stations)
   --install-cmd <c>, --test-cmd <c>, --review-by <x>
   --resume <taskId>     finish an interrupted send
+  --to-repo [Owner/name] send the work to the Orbiter's attached repo instead of the Factory (Mission Control 0.21.7):
+                        no Owner/name lets the Orbiter's setting pick. Nothing is built or uploaded: the Orbiter starts from
+                        the repo on GitHub, so push your work first. With --after <taskId> (your repo task on the same repo)
+                        or --line <branch> (the branch to start from); no --subject, --repo, --project, --touches or --mode
   --formation <name>    send to a Formation (a team of Orbiters, Mission Control 0.20.0) instead of an Orbiter: its
                         orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --project,
                         --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd; --repo is then one of
@@ -206,7 +218,7 @@ async function checkPick({ seat, orbiterId, space, say }) {
 
 /** createTask's §24 refusals, with what to do next (the codes and details are Mission Control's, §24.2, 24.5, 24.6); §41's pick
  *  refusals as one line in Mission Control's words, as the check prints them. */
-function withSendHints(e, { after, space }) {
+function withSendHints(e, { after, space, orbiterId }) {
   const words = spaceRefusal(e, { space, after });
   if (words) return words;
   if (!(e instanceof McError)) return e;
@@ -227,6 +239,7 @@ function withSendHints(e, { after, space }) {
     case 'bad_after': e.hint = '--after names one of your own full-mode own-repo tasks in the same project, not cancelled'; break;
     case 'not_found': if (after) e.hint = `--after ${after}: no such task of yours`; break;
     case 'bad_touches': e.hint = 'one comma-separated value of folder prefixes relative to the repo root, each ending in /, like --touches console/,docs/'; break;
+    case 'repo_only': e.hint = workTargetHint(e.code, e.body, { orbiterId }); break; // §60.8: a Factory pick to a repo_only Orbiter
     default: break;
   }
   return e;
@@ -426,6 +439,106 @@ async function sendFormation({ args, space, say }) {
   return 0;
 }
 
+// ── §60.8: orbit send <orbiter> --to-repo ──
+const TO_REPO_USAGE = 'orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--json]';
+/** --to-repo's value: true (no name) → null; Owner/name, https://github.com/Owner/name or git@github.com:Owner/name(.git) → "Owner/name". */
+export function toRepoOf(v) {
+  if (v === true) return null;
+  const raw = String(v).trim();
+  // t-1252 (N3): only a bare --to-repo leaves the pick to the Orbiter's setting (V659); an explicit empty value is a mistake
+  if (!raw) throw new OrbitError(`--to-repo "${String(v)}" names no repo: give Owner/name, or no value at all to let the Orbiter's setting pick\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
+  if (raw.toLowerCase() === 'factory') throw new OrbitError(`--to-repo names a repo; to send to the Factory leave --to-repo out and send with --subject <name>, or --repo <path> --project <name>\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
+  const url = githubRepoOf(raw);
+  if (url) return url;
+  if (REPO_RE.test(raw) && !raw.split('/').some((x) => x === '.' || x === '..')) return raw;
+  throw new OrbitError(`--to-repo ${raw} isn't a repo: give Owner/name (or https://github.com/Owner/name), or no value to let the Orbiter's setting pick. The Orbiter comes first: orbit send <orbiterId> --to-repo …\nusage: ${TO_REPO_USAGE}`, { code: 'bad_repo', exitCode: 2 });
+}
+/** The usage checks of a --to-repo send, before any call. → { orbiterId, repo, after?, line?, title, brief }. */
+function toRepoInput(args) {
+  const usage = (m) => new OrbitError(`${m}\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
+  for (const flag of ['repo', 'project', 'subject', 'touches', 'mode', 'resume', 'formation', 'install-cmd', 'test-cmd']) {
+    if (args[flag] !== undefined) throw usage(`--${flag} isn't for a --to-repo send: ${flag === 'repo' || flag === 'project' || flag === 'subject' || flag === 'touches' || flag === 'mode' ? 'it sends to the Factory, with a bundle; --to-repo sends the brief to the Orbiter\'s attached repo' : flag === 'resume' ? 'a --to-repo send uploads nothing, so there is nothing to resume' : flag === 'formation' ? 'a Formation run names its repo with --formation <name> --repo owner/name' : 'the repo\'s own setup decides how it builds and tests'}`);
+  }
+  if (args.after !== undefined && args.line !== undefined) throw usage('--after and --line both name where the task starts: give one (--after starts from that task\'s branch)');
+  for (const flag of ['after', 'line']) if (args[flag] === true || (args[flag] !== undefined && String(args[flag]).trim() === '')) throw usage(`--${flag} needs a value`);
+  const repo = toRepoOf(args['to-repo']);
+  const orbiterId = args._[0];
+  if (!orbiterId) throw usage('missing <orbiterId>');
+  const title = args.title && args.title !== true ? String(args.title) : null;
+  if (!title) throw usage('missing --title');
+  if (title.length > 120) throw new OrbitError(`title is ${title.length} chars; the limit is 120`, { exitCode: 2 });
+  if (args.brief !== undefined && args['brief-file'] !== undefined) throw usage('give the brief once: --brief-file or --brief, not both');
+  let brief;
+  if (args['brief-file'] && args['brief-file'] !== true) brief = readFileSync(String(args['brief-file']), 'utf8');
+  else if (args.brief && args.brief !== true) brief = String(args.brief);
+  else brief = title;
+  if (brief.length > 20000) throw new OrbitError(`brief is ${brief.length} chars; the limit is 20,000`, { exitCode: 2 });
+  return { orbiterId, repo, ...(args.after !== undefined && { after: String(args.after).trim() }), ...(args.line !== undefined && { line: String(args.line).trim() }), title, brief };
+}
+/**
+ * §60.8: inside a clone of `repo` (its origin, HTTPS or SSH, without regard to case), refuse when HEAD holds commits no origin/* ref
+ * holds: the Orbiter starts from the repo on GitHub and would never see them. Elsewhere (no clone, another repo's clone, no name) the
+ * brief goes alone. → the clone's root when it is the repo's, else null.
+ */
+export function assertPushedClone(cwd, repo) {
+  if (!repo || !isGitRepo(cwd)) return null;
+  const root = repoRoot(cwd);
+  if (!sameRepo(originRepo(root), repo)) return null;
+  const { count, detached } = unpushedOnHead(root);
+  if (count > 0) {
+    throw new OrbitError(`push your work first, or send to the Factory: ${detached ? 'this detached HEAD' : 'HEAD'} in your clone of ${repo} holds ${count} commit${count === 1 ? '' : 's'} that origin doesn't have, and the Orbiter starts from the repo on GitHub, so it would never see ${count === 1 ? 'it' : 'them'}`, { code: 'unpushed_work', exitCode: 1, hint: `git push, then send again; or send your code to the Factory: orbit send <orbiterId> --repo ${root} --project <name>` });
+  }
+  return root;
+}
+/** createTask { repo }'s refusals in words: the §60 hints, the space's words, the pick's. */
+function toRepoRefusal(e, { orbiterId, space, after, line }) {
+  if (!(e instanceof McError)) return e;
+  // t-1252 (S3): Mission Control 0.21.6 refuses { kind norepo, repo } as missing_subject before any transport check; both mean "no §60.8"
+  if (e.status === 400 && (e.code === 'bad_transport' || e.code === 'missing_subject')) return new OrbitError('this station\'s Mission Control takes no --to-repo send: it runs a contract below 0.21.7, where every task goes through the Factory', { code: 'mc_too_old', exitCode: 1, hint: 'send with --subject <name>, or --repo <path> --project <name>, meanwhile' });
+  // t-1296 (t-1275 N2): a --line-only send names a line too, so it gets the same hint
+  if (e.code === 'orbiter_too_old' && (after ?? line) !== undefined) e.hint = `${orbiterId} runs an Uplink below 0.21.7, which can't start a repo task from another task's branch or a named line: send without --after or --line, or to another Orbiter`;
+  else if (e.code === 'orbiter_too_old') e.hint = `${orbiterId} runs an Uplink below the one repo work needs: it updates at its next session start`;
+  else if (e.code === 'not_found' && after) e.hint = `--after ${after}: no such task of yours`;
+  else {
+    const hint = workTargetHint(e.code, e.body, { orbiterId, toRepo: true });
+    if (hint) e.hint = hint;
+    else return withSendHints(e, { space, orbiterId });
+  }
+  return e;
+}
+/** orbit send <orbiter> --to-repo: createTask { repo } → the task and its target, printed. */
+async function sendToRepo({ args, space, say }) {
+  const input = toRepoInput(args); // usage checks, then the clone check: both before any call
+  assertPushedClone(process.cwd(), input.repo);
+  const seat = await completeSeat(requireSeat());
+  const mc = seatClient(seat);
+  let created;
+  try {
+    created = await mc.call('createTask', {
+      stationId: seat.stationId, kind: 'norepo', title: input.title, brief: input.brief, assignedSeatId: input.orbiterId,
+      repo: input.repo, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }),
+      ...(space !== undefined && { spaceId: space }),
+      reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
+    });
+  } catch (e) { throw toRepoRefusal(e, { orbiterId: input.orbiterId, space, after: input.after, line: input.line }); }
+  if (!created?.taskId) throw new OrbitError('createTask returned no task', { code: 'bad_answer' });
+  const target = created.target?.target === 'repo' && typeof created.repo === 'string' ? created.repo : null;
+  if (!target) throw new OrbitError(`Mission Control created ${created.taskId} without saying it goes to a repo: it speaks a contract below 0.21.7`, { code: 'mc_too_old', hint: `cancel ${created.taskId} (orbit cancel ${created.taskId}) and send with --subject or --repo --project meanwhile` });
+  const out = { taskId: created.taskId, orbiterId: input.orbiterId, title: input.title, stationId: seat.stationId, spaceId: space ?? null, state: created.state ?? 'ready', target: created.target, repo: target, repoBranch: created.repoBranch ?? null, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }), ring: created.ring ?? null };
+  if (args.json) { console.log(JSON.stringify(out)); return 0; }
+  say(`task ${out.taskId} sent to ${out.orbiterId}: "${out.title}"`);
+  if (space !== undefined) say(`station (space): ${space}`);
+  say(`Goes to ${target}${out.repoBranch ? ` (branch ${out.repoBranch})` : ''}`);
+  if (input.line !== undefined) say(`starts from ${target}'s ${input.line}`);
+  if (out.state === 'waiting' && input.after) say(`waiting on ${input.after}; it starts from that task's branch when it delivers`);
+  else if (input.after) say(`stacked after ${input.after}: the Orbiter starts from its branch`);
+  say(`taskId: ${out.taskId}`);
+  say(`state: ${out.state}`);
+  if (out.ring) say(out.ring.ok ? `ring: ok (${out.ring.target}${out.ring.mode ? `, ${out.ring.mode}` : ''})` : `ring: failed (${out.ring.error}); the orbiter will see the task on its next poll`);
+  say(`next: the Orbiter works in ${target} and opens a PR there; its report comes to the Factory as usual. Arm \`orbit watch\` as a background command (skill orbit-watch).`);
+  return 0;
+}
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help'], aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
@@ -433,6 +546,7 @@ export async function run(argv) {
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
   if (args.space !== undefined && args.resume) throw new OrbitError('--space is for a new send: a resumed task keeps the station it was sent to', { exitCode: 2 });
   const space = args.space !== undefined ? String(args.space).trim() : undefined;
+  if (args['to-repo'] !== undefined) return sendToRepo({ args, space, say }); // §60.8: its usage and clone checks come before any call
   if (args.formation !== undefined) return sendFormation({ args, space, say }); // §56.9: its usage checks come before the seat's first call
   const seat = await completeSeat(requireSeat()); // a seat enrolled while whoami was down has no station yet
   const mc = seatClient(seat);
@@ -497,7 +611,7 @@ export async function run(argv) {
         assignedSeatId: orbiterId,
         reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
       });
-    } catch (e) { throw withSendHints(e, { ...stack, space }); }
+    } catch (e) { throw withSendHints(e, { ...stack, space, orbiterId }); }
     if (!created?.taskId) throw new OrbitError('createTask returned no task', { code: 'bad_answer' });
     const taskId = created.taskId;
     if (!created.upload?.url) throw new OrbitError(`Mission Control created ${taskId} but minted no upload: it speaks a contract below 0.2`, { code: 'mc_too_old', hint: 'Mission Control must run contract 0.2.0 for the bundle transport (§14)' });

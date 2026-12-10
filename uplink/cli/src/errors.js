@@ -31,3 +31,35 @@ export class McError extends OrbitError {
     this.body = body;
   }
 }
+
+/** `details.repos` of a §60 refusal (pick_repo, repo_only, orbiter_repo_only): the Owner/name strings, else []. */
+export const reposOfDetails = (body) => {
+  const r = body && typeof body === 'object' ? body.error?.details?.repos : undefined;
+  return Array.isArray(r) ? r.filter((x) => typeof x === 'string' && x) : [];
+};
+/**
+ * §60.3, §60.8 (Mission Control and Uplink 0.21.7): the hint for a send's refusal by where the Orbiter's work goes, for an Orbiter
+ * send to the Factory (--subject, --repo with --project) and for `--to-repo` alike. → a hint, or undefined for another code.
+ */
+export function workTargetHint(code, body, { orbiterId = 'the Orbiter', toRepo = false } = {}) {
+  const repos = reposOfDetails(body);
+  const named = repos.length ? repos.join(', ') : null;
+  switch (code) {
+    case 'repo_only': // a Factory pick to a repo_only Orbiter: this is the one the plan names
+      return `${orbiterId} takes repo work only (Where work goes: repo only): send it to its repo with orbit send ${orbiterId} --to-repo${repos.length === 1 ? ` ${repos[0]}` : named ? ` <one of ${named}>` : ''}; nothing is uploaded`;
+    case 'pick_repo':
+      return `${orbiterId} has ${named ? `these repos you may use: ${named}` : 'several repos you may use'}: name one with --to-repo <Owner/name>`;
+    case 'repo_only_no_repo':
+      return `${orbiterId} takes repo work only and has no repo attached: ask for one on its Repos tab in the Console, or ask its holder to change Where work goes`;
+    case 'factory_only':
+      return toRepo ? `${orbiterId} sends all its work to the Factory (Where work goes: Factory only): send with --subject <name>, or --repo <path> --project <name>, instead of --to-repo` : undefined;
+    case 'repo_not_yours':
+      return `only ${orbiterId}'s holder, the person who asked for that repo, or the owner may send work into it`;
+    case 'repo_not_attached':
+      return `that repo isn't attached to ${orbiterId}: ask for it on its Repos tab in the Console`;
+    case 'after_not_same_repo':
+      return '--after names one of your own repo tasks on the same repo';
+    default:
+      return undefined;
+  }
+}

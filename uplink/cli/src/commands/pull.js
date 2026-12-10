@@ -7,6 +7,13 @@
 // pulled as a snapshot, and says so.
 // §52.5 (v0.15.0): a task another identity of this device owns is conflict 2: its question and the two commands (--as-owner,
 // --take-over), exit 3 (src/session.js).
+// §60.8 (Uplink 0.21.7): a repo task (`repo` set: its code went to the Orbiter's attached repo, not the Factory) is pulled from
+// GitHub: `git fetch` of its repoBranch into local branch orbit/<taskId>, in the clone --repo names or this folder's, through the
+// clone's origin when it is that repo (the person's own GitHub access), else https://github.com/<repo>.git. A failure (no access,
+// the branch not pushed yet, a local orbit/<taskId> that isn't behind it) names the repo, the branch and the repo's PR when the
+// Orbiter reported one. It never asks for a Factory bundle. t-1252: a clone whose origin is another GitHub repo is refused (exit 2,
+// S1); a local orbit/<taskId> the fetch can't move (its own commits, or checked out) is named as the cause (N2).
+// t-1256 (S1): which repo the clone is comes from its origin as written in the config, never through insteadOf (git.js originRepo).
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -15,7 +22,7 @@ import { seatClient } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
 import { pullFullFromBundle, pullSnapshotFromBundle, pullSubjectFromBundle, bundleIsForeign, tmpDir } from '../factory.js';
 import { getBundle } from '../bundle.js';
-import { isGitRepo, repoRoot } from '../git.js';
+import { git, isGitRepo, repoRoot, originRepo, sameRepo } from '../git.js';
 import { ownerFlags, onConflict } from '../session.js';
 
 function hinted(e, taskId) {
@@ -36,6 +43,45 @@ export async function downloadOut({ mc, taskId, flags = {}, file, get = getBundl
   return { dl, got };
 }
 
+/** links.repoPr from the newest report that carries one (§51.4), else null. */
+const repoPrOf = (reports) => [...(reports ?? [])].reverse().find((r) => typeof r?.links?.repoPr === 'string' && r.links.repoPr)?.links.repoPr ?? null;
+
+/** §60.8: `orbit pull` on a repo task: its repoBranch from GitHub into orbit/<taskId>; never a Factory bundle. */
+export function pullRepoTask({ task, reports, args, say }) {
+  const taskId = task.id;
+  const branch = task.repoBranch;
+  const pr = repoPrOf(reports);
+  const where = `${branch ?? 'its branch'} of ${task.repo}${pr ? ` (PR ${pr})` : ''}`;
+  if (typeof branch !== 'string' || !branch) throw new OrbitError(`task ${taskId} goes to ${task.repo} but names no branch there yet; nothing to pull`, { exitCode: 1 });
+  const repoPath = resolve(args.repo && args.repo !== true ? String(args.repo) : process.cwd());
+  if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository: run orbit pull ${taskId} in a clone of ${task.repo}, or pass --repo <path to one>, to fetch ${where}`, { exitCode: 2 });
+  const root = repoRoot(repoPath);
+  // t-1252 (S1): a clone whose origin is another GitHub repo never takes the task's branch (it would land in an unrelated history)
+  const origin = originRepo(root);
+  if (origin && !sameRepo(origin, task.repo)) throw new OrbitError(`${root} is a clone of ${origin}, not of ${task.repo}: run it in a clone of ${task.repo}, or pass --repo <path to one>, to fetch ${where}`, { code: 'wrong_clone', exitCode: 2 });
+  const viaOrigin = !!origin;
+  const from = viaOrigin ? 'origin' : `https://github.com/${task.repo}.git`;
+  const local = `orbit/${taskId}`;
+  const hadLocal = git(root, ['rev-parse', '--verify', '-q', `refs/heads/${local}`], { allowFail: true }) !== null;
+  try {
+    git(root, ['fetch', '--no-tags', from, `refs/heads/${branch}:refs/heads/${local}`]);
+  } catch (e) {
+    const err = String(e.stderr || e.message || '');
+    const why = err.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^hint:/.test(l)).slice(-2).join(' ');
+    // t-1252 (N2): a local orbit/<taskId> the fetch can't move (it has commits of its own, or it is checked out) is the cause, not GitHub
+    const stuck = hadLocal && /non-fast-forward|\[rejected\]|refusing to fetch into|checked out/i.test(err);
+    const hint = stuck
+      ? `your local branch ${local} already exists and git can't move it to ${branch}: it has commits of its own, or it is checked out. Switch off it, or keep it under another name (git branch -m ${local} ${local}-mine), then pull again`
+      : `the branch is on GitHub once the Orbiter pushes it; you need read access to ${task.repo}${pr ? `; or open the PR: ${pr}` : ''}. Orbit never falls back to a Factory bundle for a repo task`;
+    throw new OrbitError(`couldn't fetch ${where} into ${local}: ${why || 'git fetch failed'}`, { code: 'repo_fetch_failed', exitCode: 1, hint });
+  }
+  const sha = git(root, ['rev-parse', `refs/heads/${local}`]);
+  say(`pulled ${branch} from ${task.repo}${viaOrigin ? ' (origin)' : ''} → local branch ${local} at ${sha.slice(0, 12)}. Review it, then merge it yourself or through the PR; Orbit never pushes to your origin.`);
+  if (pr) say(`repo PR: ${pr}`);
+  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, repo: task.repo, repoBranch: branch, branch: local, sha, from: viaOrigin ? 'origin' : 'github', ...(pr && { repoPr: pr }), repoPath: root }));
+  return 0;
+}
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'as-owner', 'take-over'] });
   const taskId = args._[0];
@@ -45,6 +91,7 @@ export async function run(argv) {
   const mc = seatClient(seat);
   const { task, reports } = await mc.call('getTask', { taskId });
   if (!task) throw new OrbitError(`no task ${taskId}`);
+  if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check
   if (task.transport !== 'bundle') throw new OrbitError(`task ${taskId} is a v0.1 push task (no bundles); this Uplink pulls from bundles only`, { code: 'push_task', hint: 'its work branch stays in the factory; close the task with orbit close' });
   if (!task.bundles?.out) throw new OrbitError(`task ${taskId} is ${task.state} and has no out.bundle yet; nothing to pull`, { exitCode: 1 });
   const say = (m) => { if (!args.json) console.log(m); };
