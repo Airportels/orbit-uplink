@@ -19,8 +19,8 @@ export const CLAUDE_SESSION_RE = /^[A-Za-z0-9-]{8,64}$/;
 /** §52.1: an identity id (the default `gs-<seatId>`, a named one newId('gs')); a cache naming anything else is corrupt. */
 const GS_ID_RE = /^gs-[a-z0-9-]{1,120}$/;
 
-/** §52.3: the calls that take `session`. The seat calls (groundSession included) and the person calls. */
-export const SEAT_SESSION_CALLS = Object.freeze(['createTask', 'closeTask', 'getTask', 'listTasks', 'getResultDownload', 'mintRtdbToken', 'groundSession']);
+/** §52.3: the calls that take `session`. The seat calls (groundSession included; getTaskDigests: §68.5, Mission Control 0.21.8) and the person calls. */
+export const SEAT_SESSION_CALLS = Object.freeze(['createTask', 'closeTask', 'getTask', 'listTasks', 'getResultDownload', 'mintRtdbToken', 'groundSession', 'getTaskDigests']);
 export const PERSON_SESSION_CALLS = Object.freeze(['answerItem', 'clearItem', 'listItems', 'unstickTask']); // unstickTask: §53.2 (0.16.0)
 export const SESSION_CALLS = Object.freeze([...SEAT_SESSION_CALLS, ...PERSON_SESSION_CALLS]);
 

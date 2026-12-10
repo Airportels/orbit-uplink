@@ -1,6 +1,6 @@
 // The preset-A first prompt that `orbit seat add --cloud` and `orbit slot add` print (CONTRACT §8, §10, §14, §15). The text is
 // UC's uplink/cloud/first-prompt.md (the part after its `---`, plus its ENROL_LINE variants) verbatim, as of
-// 74b7c11: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
+// ebbe2b4: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
 // The cloud seat runs `orbitctl`, UC's dependency-free helper. Placeholders filled here: STATION, HANDLE, ACCOUNT_LABEL,
 // ORBIT_MC_URL, ENROL_LINE, EXPIRES_NOTE (the last one is UL's: the token's expiry, when known). Pool slots (§15.3, `pool: true`):
 // the third ENROL_LINE variant (from the .md header); the pool key note is UC's
@@ -33,11 +33,17 @@ Rules, before anything else:
   On GitHub use \`gh api\` only (\`gh pr\` and \`gh issue\` are rejected in the cloud); if \`gh api\` is unavailable for a step, use the
   session's GitHub tools and say so in the report.
 - Report in Did / State / Need / Next, through Orbit reports (\`orbitctl report\`), not through chat.
+- Never ask in this chat or with a question form (AskUserQuestion, a multiple-choice prompt): no one watches this session, so
+  the question waits unseen and the task stalls. Ask through Mission Control: a \`progress\` or \`blocked\` report with the
+  question in \`--need\` and its choices in \`--ask-file\`, then end your turn with "WAITING FOR RINGS"; the answer comes back as
+  a ring.
 
 Set yourself up (once per session; when \`orbitctl whoami\` already shows a doorbell, step 2 opens nothing and step 4 is done, but
 step 3 is never skipped: a subscription belongs to a session, so every new session subscribes again):
 1. ${enrolLine} Then \`orbitctl whoami\` shows your seat id; the key stays in $ORBIT_HOME/seat.json (in a pool slot, with the
    proxy) and is never shown.
+   Then set this chat's title to exactly \`<seat id> - [NO TOUCH]\` (for example \`obt-006 - [NO TOUCH]\`), with the session's
+   own tool for its title. If this session has no such tool, say "title not set: no tool" in your first report.
 2. Open your doorbell in Airportels/orbit-beacon **with the session's GitHub tools** (the cloud proxy refuses \`gh api\` writes to
    beacon). Run \`orbitctl doorbell plan\`: it writes nothing and prints the exact \`repo\`, \`base\` (\`main\`), \`branch\`
    (\`doorbell/<seatId>\`), \`file\` (\`doorbell/<seatId>.md\`) and its \`content\`, the \`commitMessage\`, the \`title\` (\`[doorbell] <seatId>\`),

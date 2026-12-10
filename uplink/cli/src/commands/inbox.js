@@ -24,25 +24,74 @@ import { formatItems, listMyItems, withItemHints } from '../items.js';
 const RECENT_CANCEL_MS = 24 * 60 * 60 * 1000;
 const SEEN_MS = 2000;
 
+// §68.5 (Uplink 0.21.8, t-1346): from Mission Control 0.21.8 (whoami's `contract`, asked beside the two listTasks calls) the listed
+// tasks' detail is one getTaskDigests call ({ task, latestReport, notes, steer } each, in the order asked; a task the seat may not read
+// is { taskId, error: "not_found" } in its place) in place of one getTask per task; below 0.21.8, or when whoami fails, getTask as
+// before. Either way each task shows the same: a task whose detail can't be read shows as it was listed, with no report and no notes.
+// Without --all the two listTasks calls name the states the inbox shows (every state but closed: the open ones, delivered among them,
+// and cancelled, of which only the last 24 h's stay, as before); with --all they name none, as before.
+export const DIGESTS_MIN_CONTRACT = '0.21.8';
+export const DIGESTS_MAX = 50; // §68.5: taskIds 1–50, and --limit's default
+export const INBOX_STATES = Object.freeze(['sending', 'ready', 'waiting', 'claimed', 'working', 'delivered', 'blocked', 'cancelled']);
+/** Whether version `v` (x.y.z) is `min` or later; anything else is not. */
+export const atLeast = (v, min) => {
+  if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return false;
+  const [a, b] = [v.split('.').map(Number), min.split('.').map(Number)];
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
+};
+
 const tasksOf = (x) => (Array.isArray(x) ? x : x?.tasks ?? []);
 const latest = (reports) => [...(reports ?? [])].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
 const when = (iso) => (iso ? iso.replace('T', ' ').slice(0, 16) + 'Z' : '');
 
 export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   const mc = seatClient(seat);
-  const [mine, created] = await Promise.all([mc.call('listTasks', { assignedTo: 'me' }), mc.call('listTasks', { createdBy: 'me' })]);
+  const states = all ? {} : { states: [...INBOX_STATES] };
+  const [mine, created, contract] = await Promise.all([
+    mc.call('listTasks', { assignedTo: 'me', ...states }),
+    mc.call('listTasks', { createdBy: 'me', ...states }),
+    mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null), // §68.5: which way to read the detail; never fails the inbox
+  ]);
   const byId = new Map();
   for (const t of [...tasksOf(mine), ...tasksOf(created)]) byId.set(t.id, t);
   let tasks = [...byId.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id < b.id ? 1 : -1));
   const recentCancel = (t) => t.state === 'cancelled' && Date.now() - Date.parse(t.cancel?.at ?? '') <= RECENT_CANCEL_MS; // §53.8
   if (!all) tasks = tasks.filter((t) => t.state !== 'closed' && (t.state !== 'cancelled' || recentCancel(t)));
   tasks = tasks.slice(0, limit);
-  const details = await Promise.all(tasks.map((t) => mc.call('getTask', { taskId: t.id }).catch(() => null)));
+  const details = atLeast(contract, DIGESTS_MIN_CONTRACT) ? await digestsOf(mc, tasks) : await viaGetTask(mc, tasks);
   return tasks.map((t, i) => {
     const d = details[i];
-    const steer = [...(d?.notes ?? [])].filter((n) => typeof n?.body === 'string' && n.body.startsWith('steer: ')).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
-    return { task: d?.task ?? t, latestReport: latest(d?.reports), notes: d?.notes?.length ?? 0, ...(steer && { steer }), side: t.createdBy?.seatId === seat.seatId ? 'created' : 'assigned' };
+    return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side: t.createdBy?.seatId === seat.seatId ? 'created' : 'assigned' };
   });
+}
+
+/** A getTask answer as a digest (§68.5's shape): its newest report, how many notes, its newest `steer: ` note. */
+const fromTask = (d) => ({
+  task: d?.task ?? null,
+  latestReport: latest(d?.reports),
+  notes: d?.notes?.length ?? 0,
+  steer: [...(d?.notes ?? [])].filter((n) => typeof n?.body === 'string' && n.body.startsWith('steer: ')).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null,
+});
+
+/** Each task's getTask answer as a digest, null where getTask failed: the inbox before 0.21.8, and a refused digest chunk's fallback. */
+const viaGetTask = (mc, tasks) => Promise.all(tasks.map((t) => mc.call('getTask', { taskId: t.id }).then(fromTask, () => null)));
+
+/**
+ * §68.5: the tasks' digests in their order, DIGESTS_MAX a call (one call for --limit's default), each null where Mission Control
+ * answered { taskId, error } or nothing for it. A chunk Mission Control refused (a system slot's 403 system_slot, a 5xx) is read
+ * task by task with getTask instead, so its rows look as they did before 0.21.8 (t-1371 N5).
+ */
+async function digestsOf(mc, tasks) {
+  const out = [];
+  for (let i = 0; i < tasks.length; i += DIGESTS_MAX) {
+    const part = tasks.slice(i, i + DIGESTS_MAX);
+    const r = await mc.call('getTaskDigests', { taskIds: part.map((t) => t.id) }).then((x) => x, () => null);
+    if (r === null) { out.push(...(await viaGetTask(mc, part))); continue; }
+    const digests = Array.isArray(r?.digests) ? r.digests : [];
+    part.forEach((t, j) => { const d = digests[j]; out.push(d && !d.error && d.task?.id === t.id ? d : null); });
+  }
+  return out;
 }
 
 /**
