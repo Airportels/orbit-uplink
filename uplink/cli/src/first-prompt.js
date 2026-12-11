@@ -1,6 +1,6 @@
 // The preset-A first prompt that `orbit seat add --cloud` and `orbit slot add` print (CONTRACT §8, §10, §14, §15). The text is
 // UC's uplink/cloud/first-prompt.md (the part after its `---`, plus its ENROL_LINE variants) verbatim, as of
-// ebbe2b4: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
+// 323102bd: UL prints it verbatim (M8), and test/first-prompt.test.mjs compares the two whenever that file is in the checkout.
 // The cloud seat runs `orbitctl`, UC's dependency-free helper. Placeholders filled here: STATION, HANDLE, ACCOUNT_LABEL,
 // ORBIT_MC_URL, ENROL_LINE, EXPIRES_NOTE (the last one is UL's: the token's expiry, when known). Pool slots (§15.3, `pool: true`):
 // the third ENROL_LINE variant (from the .md header); the pool key note is UC's
@@ -37,6 +37,8 @@ Rules, before anything else:
   the question waits unseen and the task stalls. Ask through Mission Control: a \`progress\` or \`blocked\` report with the
   question in \`--need\` and its choices in \`--ask-file\`, then end your turn with "WAITING FOR RINGS"; the answer comes back as
   a ring.
+- Never run git checkout, switch, reset, merge, rebase or pull in the attached Airportels/orbit checkout: only \`orbitctl update\`
+  moves it.
 
 Set yourself up (once per session; when \`orbitctl whoami\` already shows a doorbell, step 2 opens nothing and step 4 is done, but
 step 3 is never skipped: a subscription belongs to a session, so every new session subscribes again):
@@ -50,8 +52,9 @@ step 3 is never skipped: a subscription belongs to a session, so every new sessi
    \`draft: true\` and the PR \`body\`. With the session's GitHub tools and exactly those values, create the branch from \`main\`, commit the
    file with that commit message, and open the DRAFT pull request (head the branch, base \`main\`). When \`whoami\` already shows a
    doorbell, \`plan\` prints that PR's URL and \`"open": false\`: open nothing. Only when the session has no GitHub tools:
-   \`orbitctl doorbell open\` does the same with \`gh api\`. If \`doorbell plan\` is an unknown subcommand (an older \`orbitctl\`), run
-   \`/opt/orbit/bin/orbit-refresh\` first.
+   \`orbitctl doorbell open\` does the same with \`gh api\`. If \`doorbell plan\` is an unknown subcommand (an older \`orbitctl\`), post
+   \`blocked\` on the task you hold (holding none, post nothing), end with WAITING FOR RINGS, and claim the update task when it
+   rings: it is the one task you take.
 3. Subscribe to that PR's activity with your own tools (paste its URL into this session, or turn on its PR subscription), so that a
    comment on it wakes you. If the subscribe fails (for example \`Could not subscribe to this PR\`: a previous session still holds it),
    do step 2 again with \`orbitctl doorbell plan --fresh\` (without GitHub tools, \`orbitctl doorbell open --fresh\`): another DRAFT

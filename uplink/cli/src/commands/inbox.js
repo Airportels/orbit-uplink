@@ -30,9 +30,16 @@ const SEEN_MS = 2000;
 // before. Either way each task shows the same: a task whose detail can't be read shows as it was listed, with no report and no notes.
 // Without --all the two listTasks calls name the states the inbox shows (every state but closed: the open ones, delivered among them,
 // and cancelled, of which only the last 24 h's stay, as before); with --all they name none, as before.
+// §68.9 (Uplink 0.21.9, t-1424): from Mission Control 0.21.9 (whoami's `contract`, now asked first), without --all, the two listTasks
+// calls name the open states only, and two more ask { states: ["cancelled"], updatedSince: now − 24 h } (assigned to me, created by
+// me), so the inbox no longer reads every cancel ever made; the 24-hour filter on cancel.at stays as it is. Below 0.21.9, or when
+// whoami fails, it reads as 0.21.8 does (two calls naming INBOX_STATES); with --all, two calls naming none, as before.
 export const DIGESTS_MIN_CONTRACT = '0.21.8';
+export const CANCELS_MIN_CONTRACT = '0.21.9';
 export const DIGESTS_MAX = 50; // §68.5: taskIds 1–50, and --limit's default
 export const INBOX_STATES = Object.freeze(['sending', 'ready', 'waiting', 'claimed', 'working', 'delivered', 'blocked', 'cancelled']);
+/** §68.9: the open states (INBOX_STATES without cancelled), the two listTasks calls' from Mission Control 0.21.9. */
+export const OPEN_STATES = Object.freeze(INBOX_STATES.filter((s) => s !== 'cancelled'));
 /** Whether version `v` (x.y.z) is `min` or later; anything else is not. */
 export const atLeast = (v, min) => {
   if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return false;
@@ -47,14 +54,18 @@ const when = (iso) => (iso ? iso.replace('T', ' ').slice(0, 16) + 'Z' : '');
 
 export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   const mc = seatClient(seat);
-  const states = all ? {} : { states: [...INBOX_STATES] };
-  const [mine, created, contract] = await Promise.all([
+  // §68.5 and §68.9: which way to read the tasks and their detail; never fails the inbox (null reads as below 0.21.8)
+  const contract = await mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null);
+  const bounded = !all && atLeast(contract, CANCELS_MIN_CONTRACT); // §68.9
+  const states = all ? {} : { states: [...(bounded ? OPEN_STATES : INBOX_STATES)] };
+  const since = bounded ? { states: ['cancelled'], updatedSince: new Date(Date.now() - RECENT_CANCEL_MS).toISOString() } : null;
+  const lists = await Promise.all([
     mc.call('listTasks', { assignedTo: 'me', ...states }),
     mc.call('listTasks', { createdBy: 'me', ...states }),
-    mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null), // §68.5: which way to read the detail; never fails the inbox
+    ...(since ? [mc.call('listTasks', { assignedTo: 'me', ...since }), mc.call('listTasks', { createdBy: 'me', ...since })] : []),
   ]);
   const byId = new Map();
-  for (const t of [...tasksOf(mine), ...tasksOf(created)]) byId.set(t.id, t);
+  for (const t of lists.flatMap(tasksOf)) byId.set(t.id, t);
   let tasks = [...byId.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id < b.id ? 1 : -1));
   const recentCancel = (t) => t.state === 'cancelled' && Date.now() - Date.parse(t.cancel?.at ?? '') <= RECENT_CANCEL_MS; // §53.8
   if (!all) tasks = tasks.filter((t) => t.state !== 'closed' && (t.state !== 'cancelled' || recentCancel(t)));
