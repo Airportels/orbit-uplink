@@ -1,5 +1,5 @@
 {
-  "description": "Orbit Uplink: one status block at session start (station, seat, role, version, update notice, pending counts, rules).",
+  "description": "Orbit Uplink: one status block at session start (station, seat, role, version, update notice, pending counts, rules); from 0.21.13 (§70.3) the ground task hooks: a note on each prompt, the gate before Edit, Write, NotebookEdit and Bash, and a report asked for once at the end of a turn.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,40 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs\"",
             "timeout": 90
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/task-hook.mjs\" prompt",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/task-hook.mjs\" gate",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/task-hook.mjs\" stop",
+            "timeout": 10
           }
         ]
       }

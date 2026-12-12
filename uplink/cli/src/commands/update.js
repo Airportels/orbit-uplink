@@ -13,6 +13,10 @@
 // It exits 0 only when every step that ran succeeded. Each step has its own cap from one budget, UPDATE_BUDGET_MS (375 s, the
 // caps' sum): 15 s for each `claude plugin` step and for win32's `npm prefix -g`, 120 s for the fetch, up to CLI_STEP_MS (180 s)
 // for npm, and 30 s for the version step. No session start runs it (§42 U7).
+// t-1720: the two `claude plugin` steps reach the config folder the clone (or its known_marketplaces.json entry) was found under,
+// on top of this process's env (win32 too), so a profile switcher's `claude` reaches that plugin manager. t-1765 (NIT-1, the
+// manager's ruling): for the default ~/.claude with CLAUDE_CONFIG_DIR unset and CCS_SHIM_BYPASS=1 (Claude Code keeps ~/.claude.json),
+// for any other folder with CLAUDE_CONFIG_DIR=<it> (pluginEnv).
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -62,15 +66,48 @@ export function cloneDirs(mp = 'orbit') {
  * candidate counts when its uplink/cli/package.json is there.
  */
 export function cloneCli(mp = 'orbit') {
+  return cloneSource(mp)?.cli ?? null;
+}
+
+/**
+ * t-1765 (NIT-1, the manager's ruling 12-12): the env of `orbit update`'s two `claude plugin` steps, on top of this process's env.
+ * The default folder (~/.claude): CLAUDE_CONFIG_DIR unset (as `env -u CLAUDE_CONFIG_DIR`; on win32 the key is dropped whatever
+ * its case), so Claude Code keeps its ~/.claude.json, and CCS_SHIM_BYPASS=1, so a ccswitch shim doesn't reroute the step to its
+ * profile. Any other folder: CLAUDE_CONFIG_DIR=<that folder>, as t-1720 set it.
+ */
+export function pluginEnv(configDir, c = {}, env = process.env, home = homedir()) {
+  const norm = (p) => { const r = resolve(p); return c.win ? r.toLowerCase().replace(/[\\/]+$/, '') : r.replace(/\/+$/, ''); };
+  const out = { ...env };
+  // win32's env is case-insensitive: the key goes in whatever case it was spelt, so only one remains (or none)
+  for (const k of Object.keys(out)) if (k === 'CLAUDE_CONFIG_DIR' || (c.win && k.toUpperCase() === 'CLAUDE_CONFIG_DIR')) delete out[k];
+  if (norm(configDir) !== norm(join(home, '.claude'))) return { ...out, CLAUDE_CONFIG_DIR: configDir };
+  return { ...out, CCS_SHIM_BYPASS: '1' };
+}
+
+/**
+ * cloneCli's find, with the Claude config folder it was found under (t-1720): the folder whose plugins/known_marketplaces.json
+ * named it, or whose plugins/marketplaces/<mp> it is. `orbit update` runs its `claude plugin` steps with CLAUDE_CONFIG_DIR set to
+ * that folder, so behind a profile switcher (a `claude` wrapper that sets another CLAUDE_CONFIG_DIR when none is set) the steps
+ * reach the plugin manager that holds this clone. → { cli, configDir } or null.
+ */
+export function cloneSource(mp = 'orbit') {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
-  const roots = [...new Set([join(configDir, 'plugins'), join(homedir(), '.claude', 'plugins')])];
-  const located = roots.map((r) => {
+  const configs = [...new Set([configDir, join(homedir(), '.claude')])];
+  const located = configs.map((cfg) => {
     try {
-      const loc = JSON.parse(readFileSync(join(r, 'known_marketplaces.json'), 'utf8'))?.[mp]?.installLocation;
-      return typeof loc === 'string' && loc ? loc : null;
+      const loc = JSON.parse(readFileSync(join(cfg, 'plugins', 'known_marketplaces.json'), 'utf8'))?.[mp]?.installLocation;
+      return typeof loc === 'string' && loc ? { dir: loc, configDir: cfg } : null;
     } catch { return null; }
   }).filter(Boolean);
-  return [...new Set([...located, ...cloneDirs(mp)])].map((d) => join(d, 'uplink', 'cli')).find((p) => existsSync(join(p, 'package.json'))) ?? null;
+  const cloned = configs.map((cfg) => ({ dir: join(cfg, 'plugins', 'marketplaces', mp), configDir: cfg }));
+  const seen = new Set();
+  for (const c of [...located, ...cloned]) {
+    if (seen.has(c.dir)) continue;
+    seen.add(c.dir);
+    const cli = join(c.dir, 'uplink', 'cli');
+    if (existsSync(join(cli, 'package.json'))) return { cli, configDir: c.configDir };
+  }
+  return null;
 }
 
 /**
@@ -163,17 +200,17 @@ function npm(args, timeoutMs, c) {
   return { ok: r.status === 0 && !timedOut, out, status: r.status, error: r.error };
 }
 
-function sh(cmd, args, timeoutMs) {
+function sh(cmd, args, timeoutMs, env) {
   if (timeoutMs < 1000) return { ok: false, skipped: true, out: 'skipped: no time left in the update budget', status: null, error: { code: 'skipped' } };
-  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs });
+  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs, ...(env && { env }) });
   const timedOut = r.error?.code === 'ETIMEDOUT';
   return { ok: r.status === 0 && !timedOut, out: timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s` : ((r.stdout ?? '') + (r.stderr ?? '')).trim(), status: r.status, error: r.error };
 }
 
 /** W6c: claude with `args` and a timeout, through runClaude (win32: the .exe by its path, a .cmd through cmd.exe). → as sh(). */
-function claude(args, timeoutMs, c) {
+function claude(args, timeoutMs, c, env) {
   if (timeoutMs < 1000) return { ok: false, skipped: true, out: 'skipped: no time left in the update budget', status: null, error: { code: 'skipped' } };
-  const r = runClaude(args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs }, c);
+  const r = runClaude(args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs, ...(env && { env }) }, c);
   const timedOut = r.error?.code === 'ETIMEDOUT';
   const out = r.error?.message && !timedOut ? r.error.message : timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s` : ((r.stdout ?? '') + (r.stderr ?? '')).trim();
   // "claude not found on PATH" (W6c) is the step's words, not a code
@@ -212,12 +249,16 @@ export async function run(argv = [], o = {}) {
   const app = appCopies(c);
   const side = app.families.length ? storeSide(app.families, c) : null;
   const Fnpm = side?.side === 'app' ? appNpm(app.packages, side.family, c) : null;
-  const clone = cloneCli(mp);
+  const found = (o.cloneSource ?? cloneSource)(mp);
+  const clone = found?.cli ?? null;
   let mu = { ok: true }, pu = { ok: true }, fetched = null;
   if (clone) { // as before 0.13.2
-    mu = c.win ? claude(['plugin', 'marketplace', 'update', mp], stepTimeout('plugin', left()), c) : sh('claude', ['plugin', 'marketplace', 'update', mp], stepTimeout('plugin', left()));
+    // t-1720: both steps reach the config folder the clone was found under, on top of this process's env (win32 too), so a
+    // profile switcher's `claude` reaches the plugin manager that holds it. t-1765 (NIT-1, the manager's ruling): see pluginEnv
+    const penv = pluginEnv(found.configDir, c);
+    mu = c.win ? claude(['plugin', 'marketplace', 'update', mp], stepTimeout('plugin', left()), c, penv) : sh('claude', ['plugin', 'marketplace', 'update', mp], stepTimeout('plugin', left()), penv);
     steps.push(`marketplace ${mp}: ${mu.ok ? 'updated' : `failed (${why(mu)})`}`);
-    pu = c.win ? claude(['plugin', 'update', plugin], stepTimeout('plugin', left()), c) : sh('claude', ['plugin', 'update', plugin], stepTimeout('plugin', left()));
+    pu = c.win ? claude(['plugin', 'update', plugin], stepTimeout('plugin', left()), c, penv) : sh('claude', ['plugin', 'update', plugin], stepTimeout('plugin', left()), penv);
     steps.push(`plugin ${plugin}: ${pu.ok ? 'updated (restart the session to load it)' : `failed (${why(pu)})`}`);
   } else { // X9: a synced plugin (no clone) updates through claude.ai
     steps.push(`plugin ${plugin}: no marketplace clone on this device (a plugin added in the Claude app updates through claude.ai)`);

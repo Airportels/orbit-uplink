@@ -8,7 +8,9 @@ import { startStep } from '../statusline-step.js';
 import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
-import { requireSeat, readSeat, orbitHome, ensureHome } from '../store.js';
+import { requireSeat, readSeat, orbitHome, ensureHome, isGroundSeat } from '../store.js';
+import { setUntracked, isUntracked, keptContract, refreshContract, contractAtLeast } from '../ground-task.js';
+import { spendAtTracking, transcriptOf } from '../ground-spend.js';
 import { seatClient } from '../mc.js';
 import { McError, OrbitError } from '../errors.js';
 import { claudeSessionId, CLAUDE_SESSION_RE, otherTabLine, takeOverLine, sameSessionLine, lastActiveWords, sessionsDir, isPlainMarked, OTHER_SEAT_LINE } from '../session.js';
@@ -64,10 +66,18 @@ export async function run(argv) {
     : op === 'default' ? { op: 'use', target: 'default' }
     : op === 'retire' ? { op, target: rest[0] }
     : { op };
+  // §70.3 / §69.2 (t-1655): untrack takes effect on this device first (what was made while tracked is collected, then the hooks and the
+  // spend reader stop), so turning tracking off never waits on Mission Control; it is told after, and a failure says so (exit 1)
+  if (op === 'untrack') {
+    const sid = claudeSessionId();
+    if (contractAtLeast(keptContract())) spendAtTracking(sid, transcriptOf(sid), true);
+    setUntracked(sid, true);
+  }
   let r;
   try {
     r = await mc.call('groundSession', body);
   } catch (e) {
+    if (op === 'untrack') process.stderr.write("tracking is off on this device (the hooks and the spend reader stop), but Mission Control didn't hear it: run orbit session untrack again to tell it\n");
     if (isTooOld(e)) throw new OrbitError('orbit session needs Mission Control 0.15.0 (this station runs an older one); every other command works as before', { code: 'mc_too_old', exitCode: 1 });
     if (e?.code === 'session_other_seat') { process.stderr.write(`${OTHER_SEAT_LINE}\n`); return 1; } // V179, found by this call
     if (e instanceof McError && HINTS[e.code]) e.hint = HINTS[e.code];
@@ -105,12 +115,16 @@ export async function run(argv) {
       for (const id of moved) console.log(id);
       return 0;
     }
-    case 'untrack':
+    case 'untrack': // §70.3: the hooks do nothing and no spend is collected or sent (§69.2's "off"); set above, before the call
       console.log('this session is not tracked now: its work records are deleted, and none is written until orbit session track');
       return 0;
-    case 'track':
+    case 'track': {
+      const sid = claudeSessionId();
+      if (isUntracked(sid)) spendAtTracking(sid, transcriptOf(sid), false); // §69.2's Off rule (t-1655 SHOULD-1): what was made while off is skipped, never sent
+      setUntracked(sid, false);
       console.log('this session is tracked');
       return 0;
+    }
   }
   return 0;
 }
@@ -248,6 +262,7 @@ export async function startHook() {
       mc && !plain ? mc.call('groundSession', body).catch((e) => { if (e?.code === 'session_other_seat') otherSeat = true; return null; }) : null, // unreachable, or older than 0.15.0: no session line
       collectStatus({ hook: true, timeoutMs: HOOK_MS, session: false }),
       mc ? mc.call('listTasks', { createdBy: 'me', states: OPEN }, { session: false }).catch(() => null) : null,
+      mc && isGroundSeat(seat) && !keptContract() ? refreshContract(mc) : null, // §70.3: the contract the hooks act on, kept an hour
     ]);
     const sessionLines = !seat ? [] : otherSeat ? [OTHER_SEAT_LINE] : startLines({ answer, tasks: Array.isArray(tasks) ? tasks : tasks?.tasks, seat });
     if (seat && status?.blocked) status.stuck = stuckFor(status.blocked, seat); // §53.4: counted again, now the start call has cached this session's identity

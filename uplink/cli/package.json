@@ -1,6 +1,6 @@
 {
   "name": "@airportels/orbit-cli",
-  "version": "0.21.9",
+  "version": "0.21.13",
   "description": "Orbit Uplink: the `orbit` CLI for ground and cloud seats",
   "type": "module",
   "private": true,
@@ -22,7 +22,8 @@
     "test:only": "node --test test/*.test.mjs",
     "mock-mc": "node test/mock-mc.mjs",
     "fake-orbiter": "node test/fake-orbiter.mjs",
-    "gen:first-prompt": "node scripts/gen-first-prompt.mjs"
+    "gen:first-prompt": "node scripts/gen-first-prompt.mjs",
+    "gen:spend-reader": "node scripts/gen-spend-reader.mjs"
   },
   "dependencies": {
     "firebase": "^13.4.0"

@@ -2,7 +2,7 @@
 // getResultDownload → GET to $ORBIT_HOME/tmp/<taskId>-out.bundle → verify (refs/heads/work, complete history) → own-repo full:
 // local branch orbit/<taskId>; own-repo snapshot: the orbiter's commits beyond the cut point (links.base) as patches on a new
 // branch orbit/<taskId>; no-repo subject: tasks/<taskId>/ copied into --out (default ./orbit-pull). The bundle file is deleted
-// afterwards. Uplink never pushes to the user's origin and holds no factory URL. The mode comes from the task, except that a
+// afterwards. Uplink never pushes to the user's origin; its one factory URL is a run result's read-only fetch (R19). The mode comes from the task, except that a
 // task recorded `full` whose bundle carries a snapshot history (a resumed send switched modes; Mission Control keeps `full`) is
 // pulled as a snapshot, and says so.
 // §52.5 (v0.15.0): a task another identity of this device owns is conflict 2: its question and the two commands (--as-owner,
@@ -14,6 +14,11 @@
 // Orbiter reported one. It never asks for a Factory bundle. t-1252: a clone whose origin is another GitHub repo is refused (exit 2,
 // S1); a local orbit/<taskId> the fetch can't move (its own commits, or checked out) is named as the cause (N2).
 // t-1256 (S1): which repo the clone is comes from its origin as written in the config, never through insteadOf (git.js originRepo).
+// §56.9 R19 (t-1742): a Formation run's result (the task `orbit inbox` lists as a result row). A repo run's is a repo task (§60.8's
+// path above, unchanged). A no-repo run has no bundle: its work is the run's line, which the result task starts from
+// (startFrom.branch), and that branch is fetched read-only from the Factory into local branch orbit/<taskId> of the clone --repo
+// names or this folder's. Only getTask is read. A refused read or fetch says so and points to the run's page in the Console; a run
+// whose steps moved no line has nothing to fetch. Accepting stays on the Desk. Never a push.
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -24,6 +29,47 @@ import { pullFullFromBundle, pullSnapshotFromBundle, pullSubjectFromBundle, bund
 import { getBundle } from '../bundle.js';
 import { git, isGitRepo, repoRoot, originRepo, sameRepo } from '../git.js';
 import { ownerFlags, onConflict } from '../session.js';
+
+/** §56.9 R19: the Factory, read-only (ORBIT_FACTORY_URL stands in for it in tests). Uplink only fetches from it, never pushes. */
+export const FACTORY_REPO = 'Airportels/orbit-factory';
+export const factoryUrl = (env = process.env) => env.ORBIT_FACTORY_URL || `https://github.com/${FACTORY_REPO}.git`;
+/** The Formation parts whose final is the run's result (56.4): the wrap-up, and a changes round's new wrap-up. */
+export const RESULT_PARTS = Object.freeze(['wrapup', 'changes']);
+const runPage = (task) => `the run's page in the Console (Formations, then run ${task.formation?.runId ?? '?'})`;
+
+/**
+ * §56.9 R19: `orbit pull` on a no-repo Formation result: the run's line (the result task's startFrom.branch) fetched read-only from
+ * the Factory into orbit/<taskId>. A task of the run that isn't its result, or a run that moved no line, is said in words.
+ */
+export function pullRunResult({ task, args, say }) {
+  const taskId = task.id;
+  const f = task.formation ?? {};
+  if (!RESULT_PARTS.includes(f.part)) throw new OrbitError(`task ${taskId} is a ${f.part ?? 'Formation'} task of run ${f.runId ?? '?'}, not its result: orbit pull takes the run's result (orbit inbox lists it as a result row)`, { code: 'not_a_result', exitCode: 2 });
+  const branch = typeof task.startFrom?.branch === 'string' && task.startFrom.branch ? task.startFrom.branch : null;
+  if (!branch) {
+    if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId: f.runId ?? null, nothing: true }));
+    else console.log(`nothing to bring home: run ${f.runId ?? '?'} moved no work onto its line (no step pushed a branch). Its result is the final report: read it on the Desk, or on ${runPage(task)}`);
+    return 0;
+  }
+  const repoPath = resolve(args.repo && args.repo !== true ? String(args.repo) : process.cwd());
+  if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository: run orbit pull ${taskId} in one (git init makes one), or pass --repo <path to one>, to fetch run ${f.runId ?? '?'}'s line ${branch}`, { exitCode: 2 });
+  const root = repoRoot(repoPath);
+  const local = `orbit/${taskId}`;
+  try {
+    git(root, ['fetch', '--no-tags', factoryUrl(), `refs/heads/${branch}:refs/heads/${local}`]);
+  } catch (e) {
+    const err = String(e.stderr || e.message || '');
+    const why = err.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^hint:/.test(l)).slice(-2).join(' ');
+    throw new OrbitError(`couldn't fetch run ${f.runId ?? '?'}'s line ${branch} from the Factory (${FACTORY_REPO}) into ${local}: ${why || 'git fetch failed'}`, {
+      code: 'factory_fetch_failed', exitCode: 1,
+      hint: `you need read access to ${FACTORY_REPO}, and a local ${local} git can move; or open ${runPage(task)} and accept the result on the Desk`,
+    });
+  }
+  const sha = git(root, ['rev-parse', `refs/heads/${local}`]);
+  say(`pulled run ${f.runId ?? '?'}'s line ${branch} from the Factory → local branch ${local} at ${sha.slice(0, 12)}. Review it; accept the result on the Desk. Orbit never pushes to your origin.`);
+  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId: f.runId ?? null, line: branch, branch: local, sha, from: 'factory', repoPath: root }));
+  return 0;
+}
 
 function hinted(e, taskId) {
   if (e instanceof McError) {
@@ -89,9 +135,18 @@ export async function run(argv) {
   const flags = ownerFlags(args);
   const seat = requireSeat();
   const mc = seatClient(seat);
-  const { task, reports } = await mc.call('getTask', { taskId });
+  let got;
+  try {
+    got = await mc.call('getTask', { taskId });
+  } catch (e) {
+    // §56.9 R19: a refused read says so; a run's result can still be seen and accepted in the Console and on the Desk
+    if (e instanceof McError && [403, 404].includes(e.status)) e.hint = `${e.hint ? `${e.hint}; ` : ''}if it is a Formation run's result, open the run's page in the Console (Formations) and accept it on the Desk`;
+    throw e;
+  }
+  const { task, reports } = got;
   if (!task) throw new OrbitError(`no task ${taskId}`);
-  if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check
+  if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check (a repo run's result too)
+  if (task.kind === 'formation' || (task.formation && typeof task.formation === 'object')) return pullRunResult({ task, args, say: (m) => { if (!args.json) console.log(m); } }); // §56.9 R19
   if (task.transport !== 'bundle') throw new OrbitError(`task ${taskId} is a v0.1 push task (no bundles); this Uplink pulls from bundles only`, { code: 'push_task', hint: 'its work branch stays in the factory; close the task with orbit close' });
   if (!task.bundles?.out) throw new OrbitError(`task ${taskId} is ${task.state} and has no out.bundle yet; nothing to pull`, { exitCode: 1 });
   const say = (m) => { if (!args.json) console.log(m); };

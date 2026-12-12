@@ -1,8 +1,9 @@
 // orbit slot add --account <label> [--station s] [--key-to-stdout] [--json]          createSlot (§15.2, §33.4): mint a pool slot; Mission
 //                                                                                   Control generates its id (obt-NNN), printed with the key once
 // orbit slot rotate <seatId> [--key-to-stdout] [--json]                             rotateSlot: a fresh key (the old one dies at once), same seat id + doorbell
-// orbit slot list [--station s] [--json]                                            listSlots: the station's slots as a table (no hash, no key; epoch + recycledAt, §16;
-//                                                                                   the display name, Seat.name, beside the id, §33.4)
+// orbit slot list [--station s] [--live] [--json]                                   listSlots: the station's slots as a table (no hash, no key; epoch + recycledAt, §16;
+//                                                                                   the display name, Seat.name, beside the id, §33.4); --live (Uplink 0.21.12, t-1497)
+//                                                                                   sends listSlots { live: true } (§68.4: retired slots left out, live seats only)
 // orbit slot recycle <seatId> [--force] [--epoch <n>] [--station s] [--json]       recycleSlot (§16.3, §18): epoch + 1, the old session fenced; --force releases claimed/working
 //                                                                                   tasks to ready; the epoch the admin saw goes as expectEpoch (--epoch, else read with listSlots)
 // orbit slot prompt <seatId> [--json]                                               the paste instructions + the pool first prompt again (listSlots only; never a key, §16.5)
@@ -28,7 +29,7 @@ export const WIN_NO_TERMINAL = 'no terminal: on Windows the key can\'t be shown 
 // valid as an id that already exists. Never a {handle}-{kind}-{n} seat id.
 export const SLOT_NAME_RE = /^(obt-[0-9]{3,}|[a-z][a-z0-9]*-[1-9][0-9]*)$/;
 const SEAT_LIKE_RE = /-(ground|orbiter)-\d+$/;
-const USAGE = 'orbit slot add --account <label> [--station s] [--key-to-stdout] [--json] | orbit slot rotate <seatId> [--key-to-stdout] [--json] | orbit slot list [--station s] [--json] | orbit slot recycle <seatId> [--force] [--epoch <n>] [--station s] [--json] | orbit slot prompt <seatId> [--station s] [--json]';
+const USAGE = 'orbit slot add --account <label> [--station s] [--key-to-stdout] [--json] | orbit slot rotate <seatId> [--key-to-stdout] [--json] | orbit slot list [--station s] [--live] [--json] | orbit slot recycle <seatId> [--force] [--epoch <n>] [--station s] [--json] | orbit slot prompt <seatId> [--station s] [--json]';
 const KEY_LINE = 'SECRET  network secret value: ';
 const HINTS = {
   not_registered: 'run: orbit login',
@@ -136,9 +137,10 @@ function table(rows) {
 }
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['key-to-stdout', 'json'] });
+  const args = parseArgs(argv, { booleans: ['key-to-stdout', 'json', 'live'] });
   const [sub, target] = args._;
   if (!['add', 'rotate', 'list', 'recycle', 'prompt'].includes(sub ?? '')) throw new OrbitError(`unknown subcommand "slot ${sub ?? ''}"\nusage: ${USAGE}`, { exitCode: 2 });
+  if (args.live !== undefined && sub !== 'list') throw new OrbitError(`--live goes with orbit slot list only\nusage: ${USAGE}`, { exitCode: 2 });
   const keyToStdout = Boolean(args['key-to-stdout']);
   let accountLabel = null;
   if (sub === 'add') {
@@ -159,7 +161,8 @@ export async function run(argv) {
   if (sub === 'list') {
     const stationId = stationFor(args, person);
     let rows;
-    try { rows = await mc.call('listSlots', { stationId }); } catch (e) { throw withMemberHint(withHints(e)); }
+    // §68.4 (t-1497, the reads audit's finding 7): --live asks Mission Control for live slots only (retired ones left out); without it, as before
+    try { rows = await mc.call('listSlots', { stationId, ...(args.live === true && { live: true }) }); } catch (e) { throw withMemberHint(withHints(e)); }
     rows = (Array.isArray(rows) ? rows : rows?.seats ?? []).map(({ keyHash, ...s }) => s); // no hash, whatever the server sent
     if (args.json) { console.log(JSON.stringify(rows)); return 0; }
     if (!rows.length) { console.log(`no slots in station ${stationId} (mint one: orbit slot add --account <label>)`); return 0; }

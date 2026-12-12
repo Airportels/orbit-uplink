@@ -10,6 +10,9 @@
 //   line doesn't send the same figures again at once. Only a ground seat reports: any other seat (or none) exits 1, the figures saved.
 //   A Mission Control older than 0.19.0 (postGroundUsage's 404) exits 1 saying so, and is left alone for an hour.
 // - With none: the saved figures, when they were measured and how (the status line, or a session through this command).
+// - §69.4 (Uplink 0.21.13): on a Mission Control 0.21.13 the post also carries this session's spend (ground-spend.js: collected from
+//   its transcript, cleared on the 2xx), the account and the hook-skipped count, and runsOn from --model and --effort (what the
+//   desktop app's get_session reads: configured_model, effort_level; checked as orbitctl checks them, exit 2 before anything).
 import { parseArgs } from '../args.js';
 import { readSeat, isGroundSeat } from '../store.js';
 import { seatClient } from '../mc.js';
@@ -17,9 +20,12 @@ import { McError, OrbitError } from '../errors.js';
 import { claudeSessionId } from '../session.js';
 import { usageFrom } from './heartbeat.js';
 import { saveFigures, readSaved, readMark, updateMark, writeJsonAtomic, usagePaths, mcTooOld, pct, MC_OLD_MS } from '../usage.js';
+import { spendRunsOn } from '../spend.js';
+import { contractOf, contractAtLeast } from '../ground-task.js';
+import { transcriptOf, prepareSpend, spendDone, blockSummary } from '../ground-spend.js';
 
-const USAGE = 'orbit usage [--usage <0..1>] [--five-hour <0..1>] [--weekly-resets <iso>] [--five-hour-resets <iso>] [--json]';
-const FLAGS = ['usage', 'five-hour', 'weekly-resets', 'five-hour-resets', 'json'];
+const USAGE = 'orbit usage [--usage <0..1>] [--five-hour <0..1>] [--weekly-resets <iso>] [--five-hour-resets <iso>] [--model <id>] [--effort <word>] [--json]';
+const FLAGS = ['usage', 'five-hour', 'weekly-resets', 'five-hour-resets', 'model', 'effort', 'json'];
 
 function show(json) {
   const saved = readSaved();
@@ -47,6 +53,12 @@ export async function run(argv) {
     if (e instanceof OrbitError) e.message = e.message.replace(/\nusage: .*$/s, `\nusage: ${USAGE}`); // this command's usage, not heartbeat's
     throw e;
   }
+  let runsOn;
+  try {
+    runsOn = spendRunsOn({ model: args.model === true ? '' : args.model, effort: args.effort === true ? '' : args.effort }); // §69.3's checks, exit 2
+  } catch (e) {
+    throw new OrbitError(`${e.message}\nusage: ${USAGE}`, { exitCode: 2 });
+  }
   if (!usage) return show(Boolean(args.json));
   saveFigures(usage, 'session');
   const seat = readSeat();
@@ -58,13 +70,24 @@ export async function run(argv) {
   const body = { usage, source: 'session' };
   const sid = claudeSessionId();
   if (sid) body.claudeSessionId = sid;
+  const client = seatClient(seat);
+  let prep = null;
+  if (contractAtLeast(await contractOf(client))) { // §69.4: from Mission Control 0.21.13
+    prep = prepareSpend({ sid, transcript: transcriptOf(sid), waitMs: 10_000 });
+    if (prep.unread && sid) process.stderr.write(`spend: not read (${prep.unread})\n`);
+    Object.assign(body, prep.fields);
+    if (runsOn) body.runsOn = runsOn;
+  }
   try {
-    const r = await seatClient(seat).call('postGroundUsage', body);
+    const r = await client.call('postGroundUsage', body);
+    spendDone(prep, true);
     writeJsonAtomic(usagePaths.mark(), { at, usage, source: 'session', result: 'sent', finishedAt: new Date().toISOString() });
-    if (args.json) console.log(JSON.stringify({ sent: body, received: r }));
-    else console.log(`usage sent: 5h ${pct(usage.fiveHourUtilization)} · week ${pct(usage.weeklyUtilization)} (source session${sid ? ', this Claude session' : ''})`);
+    const sent = prep?.block ? blockSummary(prep.block) : null;
+    if (args.json) console.log(JSON.stringify({ sent: { ...body, ...(body.account && { account: { email: '(sent)' } }) }, received: r, ...(sent && { spendSent: sent }) })); // 70.3: the email is never printed
+    else console.log(`usage sent: 5h ${pct(usage.fiveHourUtilization)} · week ${pct(usage.weeklyUtilization)} (source session${sid ? ', this Claude session' : ''})${sent ? `; spend: ${sent.calls} call(s), ${sent.total} tokens` : ''}`);
     return 0;
   } catch (e) {
+    spendDone(prep, false);
     if (e instanceof McError && e.status === 404) {
       updateMark({ mcOldUntil: new Date(Date.now() + MC_OLD_MS).toISOString() });
       throw new OrbitError('saved here; not sent: this station\'s Mission Control is older than 0.19.0 and doesn\'t take a device\'s usage yet');

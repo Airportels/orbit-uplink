@@ -7,13 +7,17 @@
 // §52.7 (v0.15.0): this Claude session's identity's own items and tasks first, then the device's others, each marked [<name>]
 // (`[default]` for the default's, when this session runs as a named one). With no named identity in play (one default, or Mission
 // Control 0.14.0: no ownerSession), the order and the lines are as before.
+// §56.9 R19 (t-1742): a Formation run's tasks are created by the sender's web seat, so a run sent from this device is in neither
+// listTasks; its result reaches the person as an FYI. The default view lists those FYIs (one more listItems, of FYIs) as result rows
+// before the items, each with its taskId, the run, `orbit pull <taskId>` and the Desk; `--json` adds `results` (null when the items
+// can't be read). With --fyi the same FYIs aren't listed again among the items.
 import { parseArgs } from '../args.js';
 import { readBinding, claudeSessionId } from '../session.js';
 import { requireSeat, readPerson } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
-import { formatItems, listMyItems, withItemHints } from '../items.js';
+import { formatItems, formatResults, isRunResult, listMyItems, listRunResults, withItemHints } from '../items.js';
 
 // §53.3, §53.4, §53.8 (v0.16.0): relayed tasks (Task.relay) come first, marked "relayed from the Console <when>"; run as the identity
 // that owns one, the inbox sends unstickTask { action: 'seen' } once for each relay it shows that isn't marked, after printing, and a
@@ -115,8 +119,11 @@ export async function fetchItems(args, { fyi = false, limit = 50 } = {}) {
   try {
     const stationId = stationFor(args, person);
     const mc = personClient(await getIdToken());
-    const r = await listMyItems(mc, stationId, { fyi, limit });
-    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next) };
+    const [r, results] = await Promise.all([
+      listMyItems(mc, stationId, { fyi, limit }),
+      listRunResults(mc, stationId).catch(() => null), // §56.9 R19: never fails the items
+    ]);
+    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results };
   } catch (e) {
     withItemHints(e);
     return { items: null, error: { code: e.code ?? 'error', message: e.message, ...(e.hint && { hint: e.hint }) } };
@@ -210,14 +217,18 @@ export async function run(argv) {
     console.log(JSON.stringify({
       items: items.items,
       ...(items.items ? { handles: items.handles, ...(items.more && { more: true }) } : { itemsError: items.error }),
+      results: items.results ?? null, // §56.9 R19
       tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }) })),
     }, null, 2));
     await seenAfter(tasks, order, seat);
     return 0;
   }
-  const out = items.items
-    ? formatItems(items.items, { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
-    : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`];
+  const results = items.results ?? [];
+  const shown = new Set(results.map((r) => r.itemId)); // §56.9 R19: a result row isn't listed again among the FYIs
+  const out = [...formatResults(results), ...(results.length ? [''] : [])];
+  out.push(...(items.items
+    ? formatItems(items.items.filter((it) => !(isRunResult(it) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
+    : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`]));
   out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t) }));
   console.log(out.join('\n'));
   await seenAfter(tasks, order, seat); // §53.3: after the output, so it never holds it

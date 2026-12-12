@@ -16,6 +16,11 @@
 // help): a detached process with a 5-second limit that calls postGroundUsage (source statusline, the figures, the two reset times and
 // the session's id: nothing else) and records the result on the mark. Any failure is silent and nothing is queued; a 404 (a Mission
 // Control older than 0.19.0) is remembered for an hour (usage.js MC_OLD_MS), and nothing is sent in that time.
+// §69.4 (Uplink 0.21.13): the line also starts the sender when spend is due (spendDue: a minute since the last, the transcript grown
+// or counts waiting; never for an untracked session), and the sender, on a Mission Control 0.21.13 (ground-task.js contractOf),
+// collects stdin's transcript_path under its session_id (ground-spend.js), sends the pending counts with the post (a spend-only post
+// when no figures are due), runsOn.servedModel from stdin's model.id (and runsOn.effort only when the input names one), the account
+// and the hook-skipped count, and clears what it sent on a 2xx. All silent; the line never waits for any of it.
 import { spawn } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +32,13 @@ import { readBinding, CLAUDE_SESSION_RE } from '../session.js';
 import { statuslineCommand, keptShell, killTree, isWindows } from '../platform.js';
 import { figuresFromStatusline, currentUsage, saveFigures, readSaved, claimSend, readMark, updateMark, pct, mcTooOld, MC_OLD_MS, usagePaths, sweepTmp } from '../usage.js';
 import { turnOn, turnOff, readState, userSettingsPath, currentEntry, isOrbitCommand, statePath, backupPath, keptFromBackup, recordKnows } from '../statusline-settings.js';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { orbitHome } from '../store.js';
+import { writeJsonAtomic, readJsonSoft } from '../usage.js';
+import { isUntracked, contractOf, contractAtLeast } from '../ground-task.js';
+import { prepareSpend, spendDone } from '../ground-spend.js';
+import { spendPendingOf, SPEND_MODEL_RE, SPEND_EFFORT_RE } from '../spend.js';
 
 const BIN = fileURLToPath(new URL('../../bin/orbit.js', import.meta.url));
 const USAGE = 'orbit statusline [off | on | status [--json]]';
@@ -84,6 +95,41 @@ function savedName(sid) {
   } catch {
     return null;
   }
+}
+
+/** §69.4: spend is posted at most this often from the status line. */
+export const SPEND_GAP_MS = 60_000;
+/** The sender's limit when it collects spend too (the post's own limit leaves time for the clear). */
+export const SPEND_SENDER_MS = 10_000;
+const spendSendPath = () => join(orbitHome(), 'spend-send.json');
+/**
+ * §69.4: is a spend send due for session `sid` (transcript `tp`)? A minute since the last one, and the transcript grown since or
+ * counts waiting. Claims it when due (the mark's time moves). Never for an untracked session. Never throws.
+ */
+export function spendDue(sid, tp, nowMs = Date.now()) {
+  try {
+    if (!sid || !tp || isUntracked(sid)) return false;
+    const m = readJsonSoft(spendSendPath()) ?? {};
+    const last = Date.parse(m.at);
+    if (Number.isFinite(last) && nowMs - last < SPEND_GAP_MS && nowMs >= last) return false;
+    let size = null;
+    try { size = statSync(tp).size; } catch { return false; }
+    const grown = m.sizes?.[tp] !== size;
+    if (!grown && !spendPendingOf(orbitHome(), sid)) return false;
+    writeJsonAtomic(spendSendPath(), { at: new Date(nowMs).toISOString(), sizes: { [tp]: size } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** runsOn from the status line's input (69.4): servedModel from model.id; effort only when the input names one. Pure. */
+export function runsOnOfInput(json) {
+  const out = {};
+  const id = json?.model?.id;
+  if (typeof id === 'string' && SPEND_MODEL_RE.test(id)) out.servedModel = id;
+  const e = typeof json?.effort === 'string' ? json.effort : json?.effort?.level;
+  if (typeof e === 'string' && SPEND_EFFORT_RE.test(e)) out.effort = e;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** Start the sender, detached, without waiting. → its pid, or null. Never throws. */
@@ -179,12 +225,17 @@ export async function line({ nowMs = Date.now(), stdin } = {}) {
   if (figures && !off) { try { saveFigures(figures, 'statusline', nowMs); } catch { /* a save that fails changes nothing else */ } }
   try {
     const seat = readSeat();
-    if (figures && !off && isGroundSeat(seat) && seat.seatKey) {
+    if (!off && isGroundSeat(seat) && seat.seatKey) {
       const sid = typeof json?.session_id === 'string' && CLAUDE_SESSION_RE.test(json.session_id) ? json.session_id : null;
-      if (claimSend(figures, { source: 'statusline', nowMs })) {
-        const at = readMark()?.at;
-        const pid = startSender({ usage: figures, ...(sid && { claudeSessionId: sid }), at });
-        if (pid) updateMark({ senderPid: pid, senderStartedAt: new Date().toISOString() });
+      const tp = typeof json?.transcript_path === 'string' && json.transcript_path ? json.transcript_path : null;
+      const usageDue = Boolean(figures) && claimSend(figures, { source: 'statusline', nowMs });
+      const spendOnly = !usageDue && spendDue(sid, tp, nowMs); // §69.4: spend goes at most once a minute, with or without figures
+      if (usageDue || spendOnly) {
+        if (usageDue && sid && tp) spendDue(sid, tp, nowMs); // the figures' post carries the spend: the minute starts again
+        const at = usageDue ? readMark()?.at : undefined;
+        const runsOn = runsOnOfInput(json);
+        const pid = startSender({ ...(usageDue && { usage: figures, at }), ...(sid && { claudeSessionId: sid }), ...(sid && tp && { transcript: tp }), ...(runsOn && { runsOn }) });
+        if (pid && usageDue) updateMark({ senderPid: pid, senderStartedAt: new Date().toISOString() });
       }
     }
   } catch { /* no seat, a bad seat file: the line still prints */ }
@@ -203,19 +254,34 @@ export async function line({ nowMs = Date.now(), stdin } = {}) {
 
 /** The sender: postGroundUsage with source statusline, then the result on the mark (only when the mark is still this claim's). */
 export async function send(payloadText) {
-  const timer = setTimeout(() => process.exit(0), SENDER_MS);
-  timer.unref();
   let payload;
   try { payload = JSON.parse(payloadText); } catch { return 0; }
-  const mine = (patch) => { const m = readMark(); if (!payload.at || m?.at === payload.at) updateMark(patch); };
+  const withSpend = typeof payload.transcript === 'string';
+  const limit = withSpend ? SPEND_SENDER_MS : SENDER_MS;
+  const timer = setTimeout(() => process.exit(0), limit);
+  timer.unref();
+  const hasUsage = Boolean(payload.usage);
+  const mine = (patch) => { if (!hasUsage) return; const m = readMark(); if (!payload.at || m?.at === payload.at) updateMark(patch); };
+  let prep = null;
   try {
     const seat = readSeat();
     if (!isGroundSeat(seat) || !seat.seatKey) return 0;
-    const body = { usage: payload.usage, source: 'statusline' };
-    if (typeof payload.claudeSessionId === 'string' && CLAUDE_SESSION_RE.test(payload.claudeSessionId)) body.claudeSessionId = payload.claudeSessionId;
-    await seatClient(seat, { timeoutMs: SENDER_MS - 500 }).call('postGroundUsage', body);
+    const client = seatClient(seat, { timeoutMs: withSpend ? limit - 4000 : SENDER_MS - 500 });
+    const body = { ...(hasUsage && { usage: payload.usage }), source: 'statusline' };
+    const sid = typeof payload.claudeSessionId === 'string' && CLAUDE_SESSION_RE.test(payload.claudeSessionId) ? payload.claudeSessionId : null;
+    if (sid) body.claudeSessionId = sid;
+    if (withSpend && sid && contractAtLeast(await contractOf(client))) { // §69.4: Mission Control 0.21.13 and later only
+      prep = prepareSpend({ sid, transcript: payload.transcript, waitMs: 0 });
+      Object.assign(body, prep.fields);
+      if (payload.runsOn && typeof payload.runsOn === 'object') body.runsOn = runsOnOfInput({ model: { id: payload.runsOn.servedModel }, effort: payload.runsOn.effort });
+      if (!body.runsOn) delete body.runsOn;
+    }
+    if (!body.usage && !body.spend) { spendDone(prep, false); return 0; } // nothing a post may carry alone
+    await client.call('postGroundUsage', body);
+    spendDone(prep, true);
     mine({ result: 'sent', finishedAt: new Date().toISOString() });
   } catch (e) {
+    spendDone(prep, false);
     if (e instanceof McError && e.status === 404) mine({ result: 'mc_too_old', mcOldUntil: new Date(Date.now() + MC_OLD_MS).toISOString(), finishedAt: new Date().toISOString() });
     else mine({ result: 'failed', finishedAt: new Date().toISOString() });
   }

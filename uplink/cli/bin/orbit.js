@@ -2,7 +2,8 @@
 // orbit: the Uplink CLI (CONTRACT v0.5.2 §8, §14, §15, §16, §18; §20 (v0.8.0); §24 (v0.10.0); §32.1 lines 9 and 12 (v0.12.0); §33.4, §34.3,
 // §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
 // orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer;
-// §57.4 (v0.19.0): orbit statusline and orbit usage, this device's Claude usage; §56.9 (v0.20.0's Mission Control): orbit send --formation).
+// §57.4 (v0.19.0): orbit statusline and orbit usage, this device's Claude usage; §56.9 (v0.20.0's Mission Control): orbit send --formation;
+// §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook).
 // Node 22, ESM.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -36,6 +37,8 @@ const COMMANDS = {
   cancel: () => import('../src/commands/cancel.js'), // §53.4
   statusline: () => import('../src/commands/statusline.js'), // §57.4
   usage: () => import('../src/commands/usage.js'), // §57.4
+  task: () => import('../src/commands/task.js'), // §70.3 (0.21.13)
+  hook: () => import('../src/commands/hook.js'), // §70.3: the plugin's three hooks (not in the help)
 };
 
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
@@ -75,14 +78,16 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>]
                                                        send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):
                                                        its orchestrator takes it in; no Orbiter is named and nothing is uploaded.
-                                                       Prints the run id; its gates, questions and result come to this session
-  orbit inbox [--json] [--all] [--fyi]                 my open items first (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
+                                                       Prints the run id; its gates and questions come to your inbox, its result
+                                                       to this session (a ring; a result row in orbit inbox; orbit pull) and the Desk
+  orbit inbox [--json] [--all] [--fyi]                 my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
                                                        answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
                                                        a note on its task, and the seat is rung. Yours to run: a session answers only when you tell it to
   orbit clear <itemId>                                 clear one of my items (clearItem, §20): an action, wake, alert or fyi
   orbit pull <taskId> [--repo <path>] [--out <dir>] [--as-owner | --take-over]
-                                                       bring the work home from out.bundle
+                                                       bring the work home from out.bundle (a repo task from GitHub; a Formation
+                                                       run's result: the run's branch, read-only)
   orbit close <taskId> [--pr <n>] [--force] [--as-owner | --take-over]
                                                        close a task I created (Mission Control merges a subject's factory PR server-side)
                                                        On a task another session identity of this device owns, answer, pull and close ask
@@ -103,16 +108,20 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit statusline [off | on | status [--json]]        Claude Code's status line: reads this device's two usage meters (5 hours, the week), sends
                                                        them for a ground seat when they change, and shows your own status line (kept) or Orbit's;
                                                        off puts your own back (remembered), on turns it back, status says which
-  orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--json]
+  orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--model id] [--effort word] [--json]
                                                        this device's usage: with flags (0–1, ISO times) save and send it (where no status line
-                                                       runs, as in the desktop app); with none, show what is saved
+                                                       runs, as in the desktop app), with this session's spend; with none, show what is saved
+  orbit task start --title "…" [--space <spaceId>]     a ground session's work as ground tasks (§70): one per request; report / done post
+  orbit task report --did "…" [--state] [--need] [--next]   on the open task, with this session's spend; current prints it
+  orbit task done --did "…" | orbit task current
   orbit update                                         update Uplink now
   orbit heartbeat [--state s] [--doorbell <pr>]        seat heartbeat; orbiters register their doorbell with it
   orbit --version [--check-deps]                       the version; --check-deps exits 1 when the CLI can't load its dependencies
 
 Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json (all 0600); sessions/<Claude session id>.json, this
 Claude Code session's identity (0600); statusline.json (on or off, your own status line kept), usage.json (the saved usage) and
-usage-send.json (the last send) (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
+usage-send.json (the last send) (0600); spend-mark.json and spend-pending.json (§69: what was read, what waits to be sent),
+ground-task.json (each session's open task), ground-turns/ and hook-skipped.json (the hooks') (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
 A slot key is shown once on the terminal (never stdout unless --key-to-stdout, never in --json, never on disk); paste it into the
 cloud environment's network secret for the Mission Control host (§15.6).
 The device never touches the factory: code travels as git bundles through Mission Control (no gh, no GitHub credential).

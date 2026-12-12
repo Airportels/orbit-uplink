@@ -3,6 +3,8 @@
 // Nothing here answers anything on its own: `orbit answer` is the person's (§20.4, the plugin's guidance).
 // §53.1, §53.4 (v0.16.0): a `stuck` item (a blocked report without an ask) shows the Orbiter's need with `orbit steer` and `orbit
 // cancel`; a block's own item (`block: true`) never suggests `orbit clear` (Mission Control refuses it: task_stuck).
+// §56.9 R19 (t-1742): a finished Formation run's result reaches its sender as an FYI (formation.kind "result", its taskId, the run's
+// Console link); `orbit inbox` lists those in its default view as result rows (listRunResults, formatResults), --fyi or not.
 import { McError } from './errors.js';
 
 export const ITEM_KINDS = ['go', 'decision', 'action', 'wake', 'alert', 'fyi'];
@@ -124,4 +126,39 @@ export function answerBody(item, answer, force) {
   if (ids.includes(answer)) return { optionId: answer };
   if (item.allowText) return { text: answer };
   throw usage(`"${answer}" is not an option of ${item.id}: one of ${ids.join(', ')}`);
+}
+
+/** §56.9 R19: the run-result FYI (an open fyi whose formation.kind is "result" and that names the result task). */
+export const isRunResult = (it) => it?.kind === 'fyi' && it.formation?.kind === 'result' && typeof it.taskId === 'string' && it.taskId !== '';
+
+/**
+ * §56.9 R19 (t-1742): the caller's open run-result FYIs, newest first: listItems' FYIs, every page (100 a page, oldest first
+ * (§20.4), so a new result is on the last page; at most RESULT_PAGES pages), kept to the result ones.
+ * → [{ itemId, taskId, runId, formation: { id, name }, title, why, link, createdAt }].
+ */
+export const RESULT_PAGES = 20;
+export async function listRunResults(mc, stationId) {
+  const all = [];
+  let cursor;
+  for (let page = 0; page < RESULT_PAGES; page++) {
+    const r = await mc.call('listItems', { stationId, kinds: ['fyi'], limit: 100, ...(cursor && { cursor }) });
+    all.push(...(r?.items ?? []));
+    if (!r?.next) break;
+    cursor = r.next;
+  }
+  return all.filter(isRunResult)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
+    .map((it) => ({ itemId: it.id, taskId: it.taskId, runId: it.formation.runId ?? null, formation: { id: it.formation.id ?? null, name: it.formation.name ?? null }, title: it.title, why: it.why ?? null, link: it.link ?? null, createdAt: it.createdAt ?? null }));
+}
+
+/** The result rows: the task, the run and its Formation, then how to bring it home (orbit pull), where to accept it, and the run's page. */
+export function formatResults(results) {
+  if (!results.length) return [];
+  const lines = [`run results (${results.length}): a Formation run you sent has finished`];
+  for (const r of results) {
+    lines.push(`${r.taskId}  result  run ${r.runId ?? '?'}${r.formation.name ? ` of ${r.formation.name}` : ''}  "${r.title}"  ${when(r.createdAt)}`);
+    lines.push(`        get the work: orbit pull ${r.taskId}   accept it on the Desk${r.link ? `   the run: the Console's ${r.link}` : ''}`);
+    lines.push(`        clear: orbit clear ${r.itemId}`);
+  }
+  return lines;
 }

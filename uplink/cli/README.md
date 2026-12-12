@@ -71,8 +71,8 @@ orbit enrol [--if-needed] [--token <t>]               enrol with ORBIT_ENROL_TOK
 orbit slot add --account <label> [--station s] [--key-to-stdout]   admins: mint a pool slot; Mission Control generates its id (obt-001),
                                                       printed with its key once on this terminal, the paste block and the slot's first prompt
 orbit slot rotate <seatId> [--key-to-stdout]          admins: a fresh key for a slot (the old key dies at once); seat id and doorbell kept
-orbit slot list [--station s]                         admins: the station's slots: seat id, name, account, state, doorbell, lastSeenAt,
-                                                      slot state, epoch, recycledAt, bound person
+orbit slot list [--station s] [--live]                admins: the station's slots: seat id, name, account, state, doorbell, lastSeenAt,
+                                                      slot state, epoch, recycledAt, bound person; --live leaves out retired slots
 orbit slot recycle <seatId> [--force] [--epoch <n>]   admins: a fresh session for a slot: epoch + 1, the old session stopped; --force
                                                       releases its claimed or working tasks to ready
 orbit slot prompt <seatId>                            admins: the paste instructions and the first prompt again (never the key)
@@ -102,8 +102,12 @@ orbit session new <name> | use <name> [--take-over] | default | list | retire <n
 orbit watch [--timeout <s>] [--since last] [--json]   wait for a ring for this seat, print it, exit (a background command)
 orbit status [--hook] [--json]                        seat, station, version, update notice, pending counts
 orbit statusline [off | on | status [--json]]         Claude Code's status line (below): off puts your own back, on turns Orbit's back
-orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--json]
+orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--model id] [--effort e] [--json]
                                                       this device's Claude usage: with flags, save and send it; with none, show it
+orbit task start --title "…" [--space <id>] [--json]   a ground task for this Claude Code session's request (Mission Control 0.21.13)
+orbit task report --did "…" [--did "…"] [--state s] [--need s] [--next s]   a progress report on it (Did / State / Need / Next)
+orbit task done --did "…" [--state s]                 its final report: the task is done
+orbit task current [--json]                           this session's open ground task, if any
 orbit update                                          update the plugin and reinstall this CLI (as a copy)
 orbit heartbeat [--state s] [--doorbell <pr>]         one heartbeat (orbiters register their doorbell with it)
 orbit --version [--check-deps]                        the version; --check-deps exits 1 when the CLI can't load its dependencies
@@ -168,7 +172,8 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
   variable `ORBIT_MC_URL`, and the slot's first prompt.
 - `orbit slot rotate <seatId>`: the same print rule; the old key dies the moment the call answers (seat id and doorbell kept); paste
   the new value, then start a fresh session.
-- `orbit slot list`: a table without hashes or keys, with each slot's display name (`-` while it has none) beside its id.
+- `orbit slot list`: a table without hashes or keys, with each slot's display name (`-` while it has none) beside its id. `--live`
+  (0.21.12) asks Mission Control (0.21.8 and later) for live slots only: retired slots are left out.
 - `orbit slot recycle <seatId> [--force] [--epoch <n>]`: a fresh session for the slot. The old session is stopped on its next call to
   Mission Control; key and doorbell are kept. Claimed or working tasks refuse it unless `--force`, which releases them to `ready`. It
   prints the new epoch, the released tasks and the three steps (archive the old session, start a new one in the environment, paste
@@ -219,8 +224,14 @@ leaves it (`orbit statusline on` tries again).
   whether you had a status line of your own: it says so once, and if you had one, set it again in that settings file, then run
   `orbit statusline on`.
 - **What it sends**, only when a meter moves by a point or a reset time changes (at most once a minute), or every 30 minutes: the
-  two figures, their reset times and the Claude session's id. Never your folder, model, cost, transcript or any text. It never
-  slows the line: the line never waits on the network, and a send that fails is dropped (the next change sends).
+  two figures, their reset times and the Claude session's id. From Mission Control 0.21.13 it adds what the
+  session spent: the token counts of its finished model calls, read from this session's transcript and summed by day (Asia/Bangkok)
+  and model (input, output, cache reads, cache writes); the model and effort the session runs on; and the email of the Claude
+  account signed in (from `.claude.json` in `CLAUDE_CONFIG_DIR` or your home folder, never printed). Never your folder, cost, or
+  any text of the transcript: only those counts. Each call is counted once: what was sent is marked in Orbit's folder
+  (`spend-mark.json`, `spend-pending.json`), a send that fails keeps its counts for the next one, and a session with tokens to send
+  but no meter change sends them at most once a minute. It never slows the line: the line never waits on the network, and a send
+  that fails is dropped (the next change sends).
 - **The file:** setup rewrites it whole, with every other setting as it was, and its indent, line ends and byte-order mark kept; a
   file with a second name (a hard link) is left alone, as any file Orbit can't use: setup says why. The backup of your own file is in
   Orbit's folder (`backups/`, readable only by you; `orbit statusline status` says where), never beside your settings: the first
@@ -241,7 +252,30 @@ leaves it (`orbit statusline on` tries again).
 - **Where no status line runs** (`claude -p`, and the Claude desktop app's sessions), a session that can read the plan's limits
   passes them to `orbit usage --five-hour <0–1> --usage <0–1>`; Orbit's session-start block asks it to.
 - Orbit's folder holds `statusline.json` (on or off, your own status line), `usage.json` (the last figures) and
-  `usage-send.json` (the last send).
+  `usage-send.json` (the last send), and from 0.21.13 `spend-mark.json`, `spend-pending.json` and `spend-send.json` (above).
+
+## Ground tasks: `orbit task` and the plugin's hooks
+
+From Mission Control 0.21.13 a request you make in Claude Code on a computer with a ground seat is a ground task:
+Mission Control shows it beside the Orbiters' tasks, with its reports and what it spent. Claude names it and reports it with
+`orbit task`; the plugin's hooks remind it to.
+
+- `orbit task start --title "…"` opens the session's task (`--space <id>` puts it in a space: the id `orbit stations` prints). A
+  session has one open task: a second start says which is open and exits 3. `orbit task report --did "…"` posts a progress
+  report, `orbit task done --did "…"` the final one, which closes the task; each carries what the session spent since the last
+  report. `orbit task current` names the open task. The tasks are kept in Orbit's folder (`ground-task.json`).
+- **The hooks** (in the plugin's `hooks/hooks.json`): when you send a prompt, Claude is told this session's task, or that it has
+  none; before Edit, Write, NotebookEdit or a Bash command (but `orbit …` itself) with no open task, the tool is held once with
+  `orbit task start --title "…"` as the way on (Read, Grep and Glob always work); when Claude ends a turn that changed something and
+  has not reported, it is asked once to run `orbit task report` (Claude Code's `stop_hook_active` ends it there).
+- **They never stop your work.** A hook never calls Mission Control, gets 8 seconds, and on any error lets the tool through and
+  counts a skip, sent with the next report. When `orbit task start` can't reach Mission Control, gets an error from it, or finds
+  the session isn't tracked there, it says so and exits 0, and for the next 15 minutes the tools go through without a task (one
+  line and one skip a turn); then it asks again. `orbit task done … && orbit task start …` passes as one command. They do nothing until this computer has a ground seat and has seen Mission Control
+  0.21.13 or later in the last hour, nor where the CLI is older than the plugin's hooks.
+- **Off:** `orbit session untrack` turns them off for this Claude Code session (on this computer first, even when Mission Control
+  can't be reached), and no spend is read or sent for it; `orbit session track` turns them back on, and what the session spent
+  while off is never sent.
 
 ## Rings and updates
 

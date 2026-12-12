@@ -83,7 +83,9 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
                         orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --project,
                         --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd; --repo is then one of
                         the Formation's repos, as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.
-                        Nothing is built or uploaded; the run's gates, questions and result come to this session and your inbox
+                        Nothing is built or uploaded. The run's gates and questions come to your inbox; its result comes to
+                        this session (a ring, and orbit inbox lists it as a result row: orbit pull <taskId> brings the work
+                        home) and to the Desk, where you accept it
   --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run)
 
   The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
