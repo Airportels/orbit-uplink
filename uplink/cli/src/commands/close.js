@@ -8,6 +8,11 @@
 // like every other command, with a hint per code below.
 // §52.5 (v0.15.0): a task another identity of this device owns is conflict 2: its question and the two commands (--as-owner,
 // --take-over), exit 3 (src/session.js).
+// §73.2 (Mission Control 0.21.15, t-1801): a Formation run's result (Task.alsoReportTo is this seat: the run was sent from here with
+// its result to this session too) is accepted here as on the Desk: closeTask closes it mergeless and archives it on the sender's Desk.
+// Only from the sending session: another session on this Mac gets conflict 2's question and the two commands (act as the sending
+// session with --as-owner, or take the task over with --take-over); any other seat (the same person's other devices too) is 409
+// formation_task, in words that say where it can be accepted; a result that isn't delivered (a changes round on it) is invalid_move.
 import { parseArgs } from '../args.js';
 import { requireSeat } from '../store.js';
 import { seatClient } from '../mc.js';
@@ -24,6 +29,17 @@ const HINTS = (taskId, task) => ({
   invalid_move: 'only a delivered task closes (orbit status / orbit inbox show the state)',
   not_creator: 'only the seat that sent a task closes it',
 });
+/** §73.2: a Formation task's refusals in words (formation_task: another seat; invalid_move on a run's result). */
+function formationWords(e, taskId, task) {
+  if (!(e instanceof McError)) return null;
+  if (e.code === 'formation_task') {
+    return new OrbitError(`${taskId} is a Formation run's task, and this device didn't send the run (or its result goes to the Desk only): accept the run's result on the Desk, or with orbit close ${taskId} from the Mac session that sent the run [formation_task]`, { code: 'formation_task', exitCode: 1, hint: 'a run is cancelled from its page in the Console; its steps are the Formation\'s' });
+  }
+  if (e.code === 'invalid_move' && task?.kind === 'formation') {
+    return new OrbitError(`${taskId}, the run's result, is ${task.state ?? 'not delivered'}: it can be accepted once it is delivered again (a changes round may be on it) [invalid_move]`, { code: 'invalid_move', exitCode: 1, hint: 'orbit inbox shows it when it is' });
+  }
+  return null;
+}
 
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'force', 'as-owner', 'take-over'] });
@@ -49,13 +65,15 @@ export async function run(argv) {
   } catch (e) {
     const code = onConflict(e, 'close', argv, { json: args.json });
     if (code !== null) return code;
+    const words = formationWords(e, taskId, task);
+    if (words) throw words;
     if (e instanceof McError && HINTS(taskId, task)[e.code]) e.hint = HINTS(taskId, task)[e.code];
     throw e;
   }
   const closed = res?.task ?? {};
   const merge = res?.merge ?? null;
   if (merge) say(`merged factory PR #${merge.pr} (${merge.head} → ${merge.base})${merge.sha ? ` at ${String(merge.sha).slice(0, 12)}` : ''}${merge.mode === 'log' ? ' [log mode: no GitHub call under the emulator]' : ''}`);
-  say(`task ${taskId} closed (${closed.closedAt ?? 'now'})${task?.transport === 'bundle' ? '; its bundles are deleted' : ''}`);
+  say(`task ${taskId} closed (${closed.closedAt ?? 'now'})${task?.transport === 'bundle' ? '; its bundles are deleted' : ''}${task?.kind === 'formation' ? `: run ${task.formation?.runId ?? '?'}'s result is accepted, and archived on your Desk` : ''}`);
   if (args.json) console.log(JSON.stringify({ taskId, kind: task?.kind, ...(merge && { merge }), state: closed.state ?? 'closed', closedAt: closed.closedAt ?? null }));
   return 0;
 }

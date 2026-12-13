@@ -11,13 +11,19 @@
 // listTasks; its result reaches the person as an FYI. The default view lists those FYIs (one more listItems, of FYIs) as result rows
 // before the items, each with its taskId, the run, `orbit pull <taskId>` and the Desk; `--json` adds `results` (null when the items
 // can't be read). With --fyi the same FYIs aren't listed again among the items.
+// §73.2, §73.7 (Mission Control 0.21.15, t-1801): from 0.21.15 (whoami's `contract`), on a ground seat only (t-2242), one more listTasks { reportedTo: "me" } lists the
+// run results whose alsoReportTo is this seat (a run sent from here with its result to this session too): each is a task row ("result
+// of run …", side `reported`), with orbit pull and orbit close, and it replaces R19's result row for the same task (`results` leaves it
+// out; the FYI isn't listed again among the items). A landing FYI (formation.kind "landed") is listed in the default view as a
+// landed row with the repo, the PR, the sha (12), the method and who merged (t-2066, V955: no method words when Mission Control sends
+// null, for auto or a person's merge; landed.why when it sends one); `--json` adds `landings` when there is one.
 import { parseArgs } from '../args.js';
 import { readBinding, claudeSessionId } from '../session.js';
-import { requireSeat, readPerson } from '../store.js';
+import { requireSeat, readPerson, isGroundSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
-import { formatItems, formatResults, isRunResult, listMyItems, listRunResults, withItemHints } from '../items.js';
+import { formatItems, formatResults, formatLandings, isRunResult, isLanding, listMyItems, listRunFyis, withItemHints } from '../items.js';
 
 // §53.3, §53.4, §53.8 (v0.16.0): relayed tasks (Task.relay) come first, marked "relayed from the Console <when>"; run as the identity
 // that owns one, the inbox sends unstickTask { action: 'seen' } once for each relay it shows that isn't marked, after printing, and a
@@ -40,6 +46,7 @@ const SEEN_MS = 2000;
 // whoami fails, it reads as 0.21.8 does (two calls naming INBOX_STATES); with --all, two calls naming none, as before.
 export const DIGESTS_MIN_CONTRACT = '0.21.8';
 export const CANCELS_MIN_CONTRACT = '0.21.9';
+export const REPORTED_MIN_CONTRACT = '0.21.15'; // §73.2: listTasks { reportedTo: "me" }
 export const DIGESTS_MAX = 50; // §68.5: taskIds 1–50, and --limit's default
 export const INBOX_STATES = Object.freeze(['sending', 'ready', 'waiting', 'claimed', 'working', 'delivered', 'blocked', 'cancelled']);
 /** §68.9: the open states (INBOX_STATES without cancelled), the two listTasks calls' from Mission Control 0.21.9. */
@@ -63,10 +70,14 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   const bounded = !all && atLeast(contract, CANCELS_MIN_CONTRACT); // §68.9
   const states = all ? {} : { states: [...(bounded ? OPEN_STATES : INBOX_STATES)] };
   const since = bounded ? { states: ['cancelled'], updatedSince: new Date(Date.now() - RECENT_CANCEL_MS).toISOString() } : null;
+  // §73.2: asked on every read from 0.21.15 (the contract names it beside the two lists), by a ground seat only: alsoReportTo is
+  // always { kind: "ground" }, so an Orbiter's seat is never reported to and the call would be a read for nothing (t-2242)
+  const reported = isGroundSeat(seat) && atLeast(contract, REPORTED_MIN_CONTRACT);
   const lists = await Promise.all([
     mc.call('listTasks', { assignedTo: 'me', ...states }),
     mc.call('listTasks', { createdBy: 'me', ...states }),
     ...(since ? [mc.call('listTasks', { assignedTo: 'me', ...since }), mc.call('listTasks', { createdBy: 'me', ...since })] : []),
+    ...(reported ? [mc.call('listTasks', { reportedTo: 'me', ...states }).catch(() => [])] : []), // never fails the inbox
   ]);
   const byId = new Map();
   for (const t of lists.flatMap(tasksOf)) byId.set(t.id, t);
@@ -77,7 +88,8 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   const details = atLeast(contract, DIGESTS_MIN_CONTRACT) ? await digestsOf(mc, tasks) : await viaGetTask(mc, tasks);
   return tasks.map((t, i) => {
     const d = details[i];
-    return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side: t.createdBy?.seatId === seat.seatId ? 'created' : 'assigned' };
+    const side = t.createdBy?.seatId === seat.seatId ? 'created' : t.assignedSeatId !== seat.seatId && t.alsoReportTo?.seatId === seat.seatId ? 'reported' : 'assigned'; // §73.2: a run's result
+    return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side };
   });
 }
 
@@ -119,11 +131,11 @@ export async function fetchItems(args, { fyi = false, limit = 50 } = {}) {
   try {
     const stationId = stationFor(args, person);
     const mc = personClient(await getIdToken());
-    const [r, results] = await Promise.all([
+    const [r, fyis] = await Promise.all([
       listMyItems(mc, stationId, { fyi, limit }),
-      listRunResults(mc, stationId).catch(() => null), // §56.9 R19: never fails the items
+      listRunFyis(mc, stationId).catch(() => null), // §56.9 R19, §73.7: never fails the items
     ]);
-    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results };
+    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results: fyis?.results ?? null, landings: fyis?.landings ?? null };
   } catch (e) {
     withItemHints(e);
     return { items: null, error: { code: e.code ?? 'error', message: e.message, ...(e.hint && { hint: e.hint }) } };
@@ -139,7 +151,7 @@ export function bySession(tasks, items, seat, me = readBinding(claudeSessionId()
   const myId = me?.id ?? defaultId;
   const ownerById = new Map();
   for (const { task: t } of tasks) {
-    if (t.createdBy?.seatId !== seat.seatId) continue; // a task of another seat's: not one of this device's identities
+    if (t.createdBy?.seatId !== seat.seatId && t.alsoReportTo?.seatId !== seat.seatId) continue; // a task of another seat's (§73.2: a result reported here is this seat's)
     const o = t.ownerSession && typeof t.ownerSession.id === 'string' ? t.ownerSession : { id: defaultId, name: null };
     ownerById.set(t.id, o);
   }
@@ -179,13 +191,14 @@ export async function markSeen(tasks, { mark, seat, mc, claude = claudeSessionId
   return due.length;
 }
 
-export function formatInbox(items, seat, { mark = () => '' } = {}) {
+export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {}) {
   if (!items.length) return `inbox empty for ${seat.seatId} (no open tasks created by or assigned to me)`;
   const lines = [];
   for (const { task: t, latestReport: r, notes, side, steer } of items) {
-    const who = side === 'created' ? `→ ${t.assignedSeatId}` : `← ${t.createdBy?.seatId ?? '?'}`;
-    const what = t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
+    const who = side === 'created' ? `→ ${t.assignedSeatId}` : side === 'reported' ? '← the run' : `← ${t.createdBy?.seatId ?? '?'}`;
+    const what = side === 'reported' || t.kind === 'formation' ? `result of run ${t.formation?.runId ?? '?'}${t.repo ? ` (${t.repo})` : ''}` : t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
     lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
+    if (side === 'reported') lines.push(t.state === 'delivered' ? `        the run's result: orbit pull ${t.id} brings the work home; orbit close ${t.id} accepts it (or the Desk)${fyiOf?.(t.id) ? `; its FYI: orbit clear ${fyiOf(t.id)}` : ''}` : `        the run's result (${t.state})${t.state === 'closed' ? ': accepted' : ': a changes round is on it'}`); // §73.2
     if (isRelayed(t)) lines.push(`        relayed from the Console ${when(t.relay.at)}${t.relay.seen ? ' (picked up)' : ''}: orbit steer ${t.id} "…" or orbit cancel ${t.id}`); // §53.4
     if (t.state === 'cancelled') lines.push(`        ${cancelWords(t)}`); // §53.8
     if (t.state === 'waiting') lines.push(`        waiting on ${t.after?.taskId ?? '?'}; it starts when that task delivers${t.after?.auto ? ' (stacked by Mission Control: the same folders)' : ''}`);
@@ -213,23 +226,30 @@ export async function run(argv) {
   const order = bySession(fetched, items.items, seat); // §52.7
   const tasks = order.tasks;
   if (items.items) items.items = order.items;
+  // §73.2: a result listed as a task here (reportedTo) replaces R19's result row for the same task
+  const reportedIds = new Set(tasks.filter((i) => i.side === 'reported').map((i) => i.task.id));
+  const allResults = items.results ?? [];
+  const resultFyi = new Map(allResults.map((r) => [r.taskId, r.itemId]));
+  if (items.results) items.results = items.results.filter((r) => !reportedIds.has(r.taskId));
   if (args.json) {
     console.log(JSON.stringify({
       items: items.items,
       ...(items.items ? { handles: items.handles, ...(items.more && { more: true }) } : { itemsError: items.error }),
       results: items.results ?? null, // §56.9 R19
+      ...(items.landings?.length && { landings: items.landings }), // §73.7: only when there is one
       tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }) })),
     }, null, 2));
     await seenAfter(tasks, order, seat);
     return 0;
   }
   const results = items.results ?? [];
-  const shown = new Set(results.map((r) => r.itemId)); // §56.9 R19: a result row isn't listed again among the FYIs
-  const out = [...formatResults(results), ...(results.length ? [''] : [])];
+  const landings = items.landings ?? [];
+  const shown = new Set([...allResults, ...landings].map((r) => r.itemId)); // §56.9 R19, §73: a result or landed row (or a reported task) isn't listed again among the FYIs
+  const out = [...formatResults(results), ...(results.length ? [''] : []), ...formatLandings(landings), ...(landings.length ? [''] : [])];
   out.push(...(items.items
-    ? formatItems(items.items.filter((it) => !(isRunResult(it) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
+    ? formatItems(items.items.filter((it) => !((isRunResult(it) || isLanding(it)) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`]));
-  out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t) }));
+  out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t), fyiOf: (id) => resultFyi.get(id) ?? null }));
   console.log(out.join('\n'));
   await seenAfter(tasks, order, seat); // §53.3: after the output, so it never holds it
   return 0;

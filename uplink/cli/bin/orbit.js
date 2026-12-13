@@ -38,6 +38,8 @@ const COMMANDS = {
   statusline: () => import('../src/commands/statusline.js'), // §57.4
   usage: () => import('../src/commands/usage.js'), // §57.4
   task: () => import('../src/commands/task.js'), // §70.3 (0.21.13)
+  runs: () => import('../src/commands/runs.js').then((m) => ({ run: m.runRuns })), // §73.6 (0.21.15)
+  run: () => import('../src/commands/runs.js').then((m) => ({ run: m.runRun })), // §73.6 (0.21.15)
   hook: () => import('../src/commands/hook.js'), // §70.3: the plugin's three hooks (not in the help)
 };
 
@@ -75,11 +77,17 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit orbiters update --all [--include-spares] [--station s] [--json]
                                                        every Orbiter of the station (the owner); spares only with --include-spares
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
-  orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>]
+  orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>] [--result here|desk] [--check]
                                                        send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):
                                                        its orchestrator takes it in; no Orbiter is named and nothing is uploaded.
-                                                       Prints the run id; its gates and questions come to your inbox, its result
-                                                       to this session (a ring; a result row in orbit inbox; orbit pull) and the Desk
+                                                       Prints the run id; its gates and questions come to your inbox; a run's result
+                                                       comes to your Desk, and to this session when the Formation (or --result here)
+                                                       says so (a ring; a result row in orbit inbox; orbit pull; orbit close accepts it).
+                                                       From Mission Control 0.21.15 a ready check runs first (--check: only it);
+                                                       --result here|desk: where this run's result lands
+  orbit runs [--done | --all] [--limit N] [--json]     the Formation runs I sent (§73.6, Mission Control 0.21.15): id, state, the current
+                                                       step and its Orbiter, title, Formation, when it started; open ones unless --done/--all
+  orbit run <runId> [--json]                           one run: where it works, its settings, its steps, its result and landing
   orbit inbox [--json] [--all] [--fyi]                 my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
                                                        answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;

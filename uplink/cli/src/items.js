@@ -5,6 +5,12 @@
 // cancel`; a block's own item (`block: true`) never suggests `orbit clear` (Mission Control refuses it: task_stuck).
 // §56.9 R19 (t-1742): a finished Formation run's result reaches its sender as an FYI (formation.kind "result", its taskId, the run's
 // Console link); `orbit inbox` lists those in its default view as result rows (listRunResults, formatResults), --fyi or not.
+// §73.4, §73.7 (Mission Control 0.21.15, t-1801): a run that lands (a merge of its PR, or a push to the default branch) puts a landing
+// FYI in the sender's and the managers' inboxes (formation.kind "landed" and its `landed` block): `orbit inbox` lists those beside the
+// results (listRunFyis, formatLandings) with the repo, the PR, the sha (12) and the method, and formatItem shows the same line.
+// t-2066 (V955, Mission Control 0.21.15 after t-1895): `landed.method` is null for auto or a person's merge, and `landed.why` says who
+// merged (orbitctl or a person): the line drops the method words when it is null (never "?") and ends with the why when there is one.
+// An older Mission Control's FYI (a method always, no why) shows exactly as before.
 import { McError } from './errors.js';
 
 export const ITEM_KINDS = ['go', 'decision', 'action', 'wake', 'alert', 'fyi'];
@@ -45,6 +51,7 @@ export function formatItem(item) {
   if (item.why) lines.push(`        why: ${item.why}`);
   if (item.blocks) lines.push(`        blocks: ${item.blocks}`);
   if (item.effect) lines.push(`        effect: ${item.effect}`);
+  if (isLanding(item)) lines.push(`        landed: ${landedWords(item.landed)}`); // §73.7
   const opts = orderedOptions(item);
   if (opts.length) {
     const w = Math.max(...opts.map((o) => o.id.length));
@@ -130,6 +137,21 @@ export function answerBody(item, answer, force) {
 
 /** §56.9 R19: the run-result FYI (an open fyi whose formation.kind is "result" and that names the result task). */
 export const isRunResult = (it) => it?.kind === 'fyi' && it.formation?.kind === 'result' && typeof it.taskId === 'string' && it.taskId !== '';
+/** §73.7: the landing FYI (a fyi whose formation.kind is "landed", with its `landed` block). */
+export const isLanding = (it) => it?.kind === 'fyi' && it.formation?.kind === 'landed' && !!it.landed && typeof it.landed === 'object';
+const METHOD_WORDS = { merge: 'merge commit', squash: 'squash', rebase: 'rebase', push_main: 'pushed to the default branch' };
+/** One line of words from Mission Control's text: whitespace runs (newlines included) to one space, trimmed. */
+const oneLine = (v) => String(v).replace(/\s+/g, ' ').trim();
+/**
+ * A landing's repo, PR, sha (12), method and who merged, in one line. t-2066 (V955): a null method (auto, or a person's merge) adds no
+ * method words, never "?"; `why` (who merged) is added when there is one.
+ */
+export function landedWords(l) {
+  const sha = typeof l?.sha === 'string' ? l.sha.slice(0, 12) : '?';
+  const method = l?.method === null || l?.method === undefined ? null : METHOD_WORDS[l.method] ?? oneLine(l.method);
+  const why = typeof l?.why === 'string' && oneLine(l.why) ? oneLine(l.why) : null;
+  return `${l?.repo ?? '?'} · ${l?.prUrl ? `PR ${l.prUrl}` : 'no PR'} · ${sha}${method ? ` · ${method}` : ''}${why ? ` · ${why}` : ''}${l?.allowed === false ? " · the run's settings didn't allow it" : ''}`;
+}
 
 /**
  * §56.9 R19 (t-1742): the caller's open run-result FYIs, newest first: listItems' FYIs, every page (100 a page, oldest first
@@ -137,7 +159,7 @@ export const isRunResult = (it) => it?.kind === 'fyi' && it.formation?.kind === 
  * → [{ itemId, taskId, runId, formation: { id, name }, title, why, link, createdAt }].
  */
 export const RESULT_PAGES = 20;
-export async function listRunResults(mc, stationId) {
+async function openFyis(mc, stationId) {
   const all = [];
   let cursor;
   for (let page = 0; page < RESULT_PAGES; page++) {
@@ -146,15 +168,34 @@ export async function listRunResults(mc, stationId) {
     if (!r?.next) break;
     cursor = r.next;
   }
-  return all.filter(isRunResult)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
-    .map((it) => ({ itemId: it.id, taskId: it.taskId, runId: it.formation.runId ?? null, formation: { id: it.formation.id ?? null, name: it.formation.name ?? null }, title: it.title, why: it.why ?? null, link: it.link ?? null, createdAt: it.createdAt ?? null }));
+  return all.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+}
+const rowOf = (it) => ({ itemId: it.id, taskId: it.taskId ?? null, runId: it.formation.runId ?? null, formation: { id: it.formation.id ?? null, name: it.formation.name ?? null }, title: it.title, why: it.why ?? null, link: it.link ?? null, createdAt: it.createdAt ?? null });
+export async function listRunResults(mc, stationId) {
+  return (await openFyis(mc, stationId)).filter(isRunResult).map(rowOf);
+}
+/** §56.9 R19 and §73.7: the result FYIs and the landing FYIs (each newest first, + `landed`), from one read of the open FYIs. */
+export async function listRunFyis(mc, stationId) {
+  const all = await openFyis(mc, stationId);
+  return { results: all.filter(isRunResult).map(rowOf), landings: all.filter(isLanding).map((it) => ({ ...rowOf(it), landed: { ...it.landed } })) };
+}
+/** §73.7: the landing rows: the run, its Formation, then the repo, the PR, the sha (12), the method and who merged (landedWords). */
+export function formatLandings(landings) {
+  if (!landings.length) return [];
+  const lines = [`runs landed (${landings.length}): a Formation run merged its PR or pushed the default branch`];
+  for (const l of landings) {
+    lines.push(`${l.taskId ?? '-'}  landed  run ${l.runId ?? '?'}${l.formation.name ? ` of ${l.formation.name}` : ''}  "${l.title}"  ${when(l.createdAt)}`);
+    lines.push(`        ${landedWords(l.landed)}${l.link ? `   the run: the Console's ${l.link}` : ''}`);
+    lines.push(`        clear: orbit clear ${l.itemId}`);
+  }
+  return lines;
 }
 
 /** The result rows: the task, the run and its Formation, then how to bring it home (orbit pull), where to accept it, and the run's page. */
 export function formatResults(results) {
   if (!results.length) return [];
-  const lines = [`run results (${results.length}): a Formation run you sent has finished`];
+  // t-1837 (R19 NIT-4): a run ends done or failed (56.4), and its title says which ("… finished …" or "… failed …"); never "finished"
+  const lines = [`run results (${results.length}): a Formation run you sent has ended (its title says finished or failed)`];
   for (const r of results) {
     lines.push(`${r.taskId}  result  run ${r.runId ?? '?'}${r.formation.name ? ` of ${r.formation.name}` : ''}  "${r.title}"  ${when(r.createdAt)}`);
     lines.push(`        get the work: orbit pull ${r.taskId}   accept it on the Desk${r.link ? `   the run: the Console's ${r.link}` : ''}`);

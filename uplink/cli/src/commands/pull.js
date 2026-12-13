@@ -19,6 +19,13 @@
 // (startFrom.branch), and that branch is fetched read-only from the Factory into local branch orbit/<taskId> of the clone --repo
 // names or this folder's. Only getTask is read. A refused read or fetch says so and points to the run's page in the Console; a run
 // whose steps moved no line has nothing to fetch. Accepting stays on the Desk. Never a push.
+// t-1837 (R19 SHOULD-1/2, NITs): a run's task is checked first (a repo run's step task is not_a_result, exit 2, before the repo
+// path); a result whose run hasn't finished (not delivered or closed) is refused, exit 2; a no-repo result is the line at its final's
+// links.base, never the line's tip: the line is fetched into FETCH_HEAD only and orbit/<taskId> created or fast-forwarded to that
+// commit, never forced (a diverged or checked-out one is refused, nothing moved); a refused getTask (403, 404) exits 2.
+// t-1851 (V928): a repo run's result is the run at its wrap-up's formation.landHead (the head its steps ended on), never the branch as
+// it stands now: the branch into FETCH_HEAD only, landHead fetched by its sha when the branch moved on or is gone, orbit/<taskId> moved
+// to landHead as above. A result with no landHead (a run sent before 0.21.15, a changes round's) is pulled as before, and says so.
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -41,34 +48,93 @@ const runPage = (task) => `the run's page in the Console (Formations, then run $
  * §56.9 R19: `orbit pull` on a no-repo Formation result: the run's line (the result task's startFrom.branch) fetched read-only from
  * the Factory into orbit/<taskId>. A task of the run that isn't its result, or a run that moved no line, is said in words.
  */
-export function pullRunResult({ task, args, say }) {
+export function pullRunResult({ task, reports, args, say }) {
   const taskId = task.id;
   const f = task.formation ?? {};
-  if (!RESULT_PARTS.includes(f.part)) throw new OrbitError(`task ${taskId} is a ${f.part ?? 'Formation'} task of run ${f.runId ?? '?'}, not its result: orbit pull takes the run's result (orbit inbox lists it as a result row)`, { code: 'not_a_result', exitCode: 2 });
+  const runId = f.runId ?? '?';
+  // t-1837 (R19 SHOULD-1): checked before the repo path, so a repo run's step task is refused too, with the Desk's words for its result
+  if (!RESULT_PARTS.includes(f.part)) {
+    const repoWords = typeof task.repo === 'string' && task.repo
+      ? ` A repo run's result is its one PR on ${task.repo}${task.repoBranch ? ` (branch ${task.repoBranch})` : ''}: it reaches your Desk, with the PR linked, when the run finishes.`
+      : '';
+    throw new OrbitError(`task ${taskId} is a ${f.part ?? 'Formation'} task of run ${runId}, not its result: orbit pull takes the run's result (orbit inbox lists it as a result row).${repoWords}`, { code: 'not_a_result', exitCode: 2 });
+  }
+  // t-1837 (R19 SHOULD-2): a result whose run hasn't finished (its wrap-up still open, or cancelled) has nothing to bring home yet
+  if (!RESULT_STATES.includes(task.state)) {
+    const now = task.state === 'cancelled' ? `was cancelled: run ${runId} didn't finish, so there is no result to bring home` : `is ${task.state ?? 'not finished'}: run ${runId} hasn't finished, so there is no result to bring home yet`;
+    throw new OrbitError(`task ${taskId}, run ${runId}'s result, ${now}. orbit inbox lists the result as a result row when the run ends; follow the run on ${runPage(task)}`, { code: 'run_not_finished', exitCode: 2 });
+  }
+  if (typeof task.repo === 'string' && task.repo) { // §60.8: a repo run's result is a repo task
+    // t-1851 (t-1837's choice (2), V928): pinned to the wrap-up's formation.landHead, the head the run's steps ended on, never the PR
+    // branch as it stands now; a result with no landHead (a run sent before 0.21.15, or a changes round's) is pulled as today, and says so
+    const landHead = f.part === 'wrapup' && SHA_RE.test(String(f.landHead ?? '')) ? f.landHead : null;
+    if (landHead) return pullRepoRunAt({ task, reports, args, say, landHead });
+    return pullRepoTask({ task, reports, args, say, note: `run ${runId}'s result carries no landHead (the head its steps ended on: ${f.part === 'wrapup' ? 'a run sent before 0.21.15' : `a ${f.part} round's result`}), so its branch is pulled as it stands now` });
+  }
   const branch = typeof task.startFrom?.branch === 'string' && task.startFrom.branch ? task.startFrom.branch : null;
   if (!branch) {
     if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId: f.runId ?? null, nothing: true }));
-    else console.log(`nothing to bring home: run ${f.runId ?? '?'} moved no work onto its line (no step pushed a branch). Its result is the final report: read it on the Desk, or on ${runPage(task)}`);
+    else console.log(`nothing to bring home: run ${runId} moved no work onto its line (no step pushed a branch). Its result is the final report: read it on the Desk, or on ${runPage(task)}`);
     return 0;
   }
+  // t-1837 (SHOULD-2): the result is the line as the result's final recorded it (links.base: a wrap-up is cut from the line and never
+  // moves it, 56.7), never the line's current tip, which a later round may have moved on
+  const pinned = resultCommitOf(reports);
+  if (!pinned) throw new OrbitError(`run ${runId}'s result (task ${taskId}) names no commit of its line ${branch} (its final report carries no links.base), and orbit pull never takes a line's current tip as a result: read the result on the Desk, or on ${runPage(task)}`, { code: 'no_result_commit', exitCode: 2 });
   const repoPath = resolve(args.repo && args.repo !== true ? String(args.repo) : process.cwd());
-  if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository: run orbit pull ${taskId} in one (git init makes one), or pass --repo <path to one>, to fetch run ${f.runId ?? '?'}'s line ${branch}`, { exitCode: 2 });
+  if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository: run orbit pull ${taskId} in one (git init makes one), or pass --repo <path to one>, to fetch run ${runId}'s line ${branch}`, { exitCode: 2 });
   const root = repoRoot(repoPath);
   const local = `orbit/${taskId}`;
   try {
-    git(root, ['fetch', '--no-tags', factoryUrl(), `refs/heads/${branch}:refs/heads/${local}`]);
+    // into FETCH_HEAD only: no local ref is written by the fetch, so nothing of the person's is ever forced (R19 NIT-2, Mu3)
+    git(root, ['fetch', '--no-tags', factoryUrl(), `refs/heads/${branch}`]);
   } catch (e) {
     const err = String(e.stderr || e.message || '');
     const why = err.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^hint:/.test(l)).slice(-2).join(' ');
-    throw new OrbitError(`couldn't fetch run ${f.runId ?? '?'}'s line ${branch} from the Factory (${FACTORY_REPO}) into ${local}: ${why || 'git fetch failed'}`, {
+    throw new OrbitError(`couldn't fetch run ${runId}'s line ${branch} from the Factory (${FACTORY_REPO}): ${why || 'git fetch failed'}`, {
       code: 'factory_fetch_failed', exitCode: 1,
-      hint: `you need read access to ${FACTORY_REPO}, and a local ${local} git can move; or open ${runPage(task)} and accept the result on the Desk`,
+      hint: `you need read access to ${FACTORY_REPO}, where the line must still be; or open ${runPage(task)} and accept the result on the Desk`,
     });
   }
-  const sha = git(root, ['rev-parse', `refs/heads/${local}`]);
-  say(`pulled run ${f.runId ?? '?'}'s line ${branch} from the Factory → local branch ${local} at ${sha.slice(0, 12)}. Review it; accept the result on the Desk. Orbit never pushes to your origin.`);
-  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId: f.runId ?? null, line: branch, branch: local, sha, from: 'factory', repoPath: root }));
+  const tip = git(root, ['rev-parse', 'FETCH_HEAD']);
+  if (git(root, ['merge-base', '--is-ancestor', pinned, tip], { allowFail: true }) === null) {
+    throw new OrbitError(`run ${runId}'s line ${branch} on the Factory no longer holds the result's commit ${pinned.slice(0, 12)} (it is at ${tip.slice(0, 12)}): nothing pulled, nothing moved`, { code: 'result_commit_gone', exitCode: 1, hint: `read the result on the Desk, or on ${runPage(task)}` });
+  }
+  const moved = moveLocal(root, local, pinned, { runId });
+  const later = tip !== pinned ? ` The line has moved on since (now ${tip.slice(0, 12)}); that later work isn't the result and wasn't pulled.` : '';
+  if (moved === 'kept') say(`local branch ${local} already holds run ${runId}'s result (${pinned.slice(0, 12)}), with commits of its own on top: nothing moved.${later}`);
+  else say(`pulled run ${runId}'s result from the Factory: its line ${branch} at the result's commit → local branch ${local} at ${pinned.slice(0, 12)}. Review it; accept the result on the Desk. Orbit never pushes to your origin.${later}`);
+  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId: f.runId ?? null, line: branch, branch: local, sha: pinned, lineTip: tip, ...(moved === 'kept' && { kept: true }), from: 'factory', repoPath: root }));
   return 0;
+}
+
+/** The states of a result whose run has finished (56.4: the run ends when its result's final is delivered; then it can be closed). */
+export const RESULT_STATES = Object.freeze(['delivered', 'closed']);
+const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+/** The result's commit: links.base of its newest final report (the line's commit its wrap-up was cut from), or null. */
+export const resultCommitOf = (reports) => [...(reports ?? [])].reverse().find((r) => r?.kind === 'final' && SHA_RE.test(r?.links?.base ?? ''))?.links.base ?? null;
+
+/**
+ * local branch `local` set to `sha`, never forced (t-1837, R19 NIT-2): created when missing, fast-forwarded when behind, left as it
+ * is when it already holds `sha`. One with commits the result hasn't (diverged), or checked out where it would have to move, is
+ * refused with exit 2 (t-1858, t-1854 NIT-2: a refusal, the caller's to fix, as every refusal here is), and nothing moves. → 'created' | 'moved' | 'same' | 'kept'.
+ */
+function moveLocal(root, local, sha, { runId }) {
+  const ref = `refs/heads/${local}`;
+  const now = git(root, ['rev-parse', '--verify', '-q', ref], { allowFail: true });
+  if (now === null) { git(root, ['update-ref', ref, sha, '']); return 'created'; }
+  if (now === sha) return 'same';
+  if (git(root, ['merge-base', '--is-ancestor', sha, now], { allowFail: true }) !== null) return 'kept';
+  const keep = `keep yours under another name (git branch -m ${local} ${local}-mine), then pull again`;
+  if (git(root, ['merge-base', '--is-ancestor', now, sha], { allowFail: true }) === null) {
+    throw new OrbitError(`your local branch ${local} (at ${now.slice(0, 12)}) has commits that run ${runId}'s result (${sha.slice(0, 12)}) hasn't: orbit pull never forces it, and nothing moved`, { code: 'local_branch_diverged', exitCode: 2, hint: keep });
+  }
+  const out = git(root, ['worktree', 'list', '--porcelain'], { allowFail: true }) ?? '';
+  if (out.split(/\r?\n/).includes(`branch ${ref}`)) {
+    throw new OrbitError(`your local branch ${local} is checked out, and run ${runId}'s result (${sha.slice(0, 12)}) is ahead of it: orbit pull doesn't move a checked-out branch, and nothing moved`, { code: 'local_branch_checked_out', exitCode: 2, hint: `switch off it (git switch -), or ${keep}` });
+  }
+  git(root, ['update-ref', ref, sha, now]);
+  return 'moved';
 }
 
 function hinted(e, taskId) {
@@ -93,7 +159,7 @@ export async function downloadOut({ mc, taskId, flags = {}, file, get = getBundl
 const repoPrOf = (reports) => [...(reports ?? [])].reverse().find((r) => typeof r?.links?.repoPr === 'string' && r.links.repoPr)?.links.repoPr ?? null;
 
 /** §60.8: `orbit pull` on a repo task: its repoBranch from GitHub into orbit/<taskId>; never a Factory bundle. */
-export function pullRepoTask({ task, reports, args, say }) {
+export function pullRepoTask({ task, reports, args, say, note = null }) {
   const taskId = task.id;
   const branch = task.repoBranch;
   const pr = repoPrOf(reports);
@@ -110,7 +176,8 @@ export function pullRepoTask({ task, reports, args, say }) {
   const local = `orbit/${taskId}`;
   const hadLocal = git(root, ['rev-parse', '--verify', '-q', `refs/heads/${local}`], { allowFail: true }) !== null;
   try {
-    git(root, ['fetch', '--no-tags', from, `refs/heads/${branch}:refs/heads/${local}`]);
+    // t-1858 (t-1854 NIT-1): --refmap= (empty): git's opportunistic update of refs/remotes/origin/<branch> is off, so no other ref moves
+    git(root, ['fetch', '--no-tags', '--refmap=', from, `refs/heads/${branch}:refs/heads/${local}`]);
   } catch (e) {
     const err = String(e.stderr || e.message || '');
     const why = err.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^hint:/.test(l)).slice(-2).join(' ');
@@ -123,8 +190,64 @@ export function pullRepoTask({ task, reports, args, say }) {
   }
   const sha = git(root, ['rev-parse', `refs/heads/${local}`]);
   say(`pulled ${branch} from ${task.repo}${viaOrigin ? ' (origin)' : ''} → local branch ${local} at ${sha.slice(0, 12)}. Review it, then merge it yourself or through the PR; Orbit never pushes to your origin.`);
+  if (note) say(`note: ${note}.`);
   if (pr) say(`repo PR: ${pr}`);
-  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, repo: task.repo, repoBranch: branch, branch: local, sha, from: viaOrigin ? 'origin' : 'github', ...(pr && { repoPr: pr }), repoPath: root }));
+  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, repo: task.repo, repoBranch: branch, branch: local, sha, from: viaOrigin ? 'origin' : 'github', ...(pr && { repoPr: pr }), ...(note && { note }), repoPath: root }));
+  return 0;
+}
+
+/**
+ * t-1851 (V928): a repo run's result at `landHead`, the head its steps ended on (the wrap-up's formation.landHead), never the branch as it
+ * stands now. The run's branch is fetched into FETCH_HEAD only; when it no longer holds landHead (moved on by force, or deleted after the
+ * merge), landHead itself is fetched by its sha. orbit/<taskId> is then created or fast-forwarded to landHead, never forced (moveLocal).
+ */
+function pullRepoRunAt({ task, reports, args, say, landHead }) {
+  const taskId = task.id;
+  const runId = task.formation?.runId ?? '?';
+  const branch = typeof task.repoBranch === 'string' && task.repoBranch ? task.repoBranch : null;
+  const pr = repoPrOf(reports);
+  const where = `run ${runId}'s result in ${task.repo} at ${landHead.slice(0, 12)}${branch ? ` (branch ${branch})` : ''}${pr ? ` (PR ${pr})` : ''}`;
+  const repoPath = resolve(args.repo && args.repo !== true ? String(args.repo) : process.cwd());
+  if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository: run orbit pull ${taskId} in a clone of ${task.repo}, or pass --repo <path to one>, to fetch ${where}`, { exitCode: 2 });
+  const root = repoRoot(repoPath);
+  const origin = originRepo(root);
+  if (origin && !sameRepo(origin, task.repo)) throw new OrbitError(`${root} is a clone of ${origin}, not of ${task.repo}: run it in a clone of ${task.repo}, or pass --repo <path to one>, to fetch ${where}`, { code: 'wrong_clone', exitCode: 2 });
+  const viaOrigin = !!origin;
+  const from = viaOrigin ? 'origin' : `https://github.com/${task.repo}.git`;
+  const local = `orbit/${taskId}`;
+  const lastLine = (e) => String(e?.stderr || e?.message || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^hint:/.test(l)).slice(-2).join(' ');
+  let tip = null;
+  let why = '';
+  if (branch) {
+    try {
+      git(root, ['fetch', '--no-tags', '--refmap=', from, `refs/heads/${branch}`]); // into FETCH_HEAD only: no local ref is written, refs/remotes/origin/* included (t-1858, NIT-1)
+      tip = git(root, ['rev-parse', 'FETCH_HEAD']);
+    } catch (e) {
+      why = lastLine(e);
+    }
+  }
+  const has = () => git(root, ['cat-file', '-e', `${landHead}^{commit}`], { allowFail: true }) !== null;
+  const onBranch = tip !== null && has() && git(root, ['merge-base', '--is-ancestor', landHead, tip], { allowFail: true }) !== null;
+  if (!onBranch) {
+    try {
+      git(root, ['fetch', '--no-tags', '--refmap=', from, landHead]); // by its sha: the branch moved on without it, or is gone (deleted after the merge)
+    } catch (e) {
+      why = why || lastLine(e);
+    }
+  }
+  if (!has()) {
+    const branchNow = branch ? (tip ? `its branch ${branch} is at ${tip.slice(0, 12)} without it` : `its branch ${branch} couldn't be fetched${why ? ` (${why})` : ''}`) : 'it names no branch';
+    throw new OrbitError(`couldn't fetch ${where}: ${branchNow}, and ${task.repo} didn't serve ${landHead.slice(0, 12)} itself: nothing pulled, nothing moved`, {
+      code: 'result_commit_gone', exitCode: 1,
+      hint: `you need read access to ${task.repo}${pr ? `; or open the PR: ${pr}` : ''}. orbit pull never takes the branch as it stands now as a run's result`,
+    });
+  }
+  const moved = moveLocal(root, local, landHead, { runId });
+  const later = tip && tip !== landHead ? ` The branch has moved on since (now ${tip.slice(0, 12)}); that later work isn't the result and wasn't pulled.` : '';
+  if (moved === 'kept') say(`local branch ${local} already holds run ${runId}'s result (${landHead.slice(0, 12)}), with commits of its own on top: nothing moved.${later}`);
+  else say(`pulled run ${runId}'s result from ${task.repo}${viaOrigin ? ' (origin)' : ''}: the head its steps ended on (landHead) → local branch ${local} at ${landHead.slice(0, 12)}. Review it; accept the result on the Desk. Orbit never pushes to your origin.${later}`);
+  if (pr) say(`repo PR: ${pr}`);
+  if (args.json) console.log(JSON.stringify({ taskId, kind: task.kind, runId, repo: task.repo, repoBranch: branch, branch: local, sha: landHead, landHead, ...(tip && { branchTip: tip }), ...(moved === 'kept' && { kept: true }), from: viaOrigin ? 'origin' : 'github', ...(pr && { repoPr: pr }), repoPath: root }));
   return 0;
 }
 
@@ -140,13 +263,17 @@ export async function run(argv) {
     got = await mc.call('getTask', { taskId });
   } catch (e) {
     // §56.9 R19: a refused read says so; a run's result can still be seen and accepted in the Console and on the Desk
-    if (e instanceof McError && [403, 404].includes(e.status)) e.hint = `${e.hint ? `${e.hint}; ` : ''}if it is a Formation run's result, open the run's page in the Console (Formations) and accept it on the Desk`;
+    if (e instanceof McError && [403, 404].includes(e.status)) {
+      e.hint = `${e.hint ? `${e.hint}; ` : ''}if it is a Formation run's result, open the run's page in the Console (Formations) and accept it on the Desk`;
+      e.exitCode = 2; // t-1837 (R19 NIT-1): a refused read is the caller's to fix, as every refusal here is
+    }
     throw e;
   }
   const { task, reports } = got;
   if (!task) throw new OrbitError(`no task ${taskId}`);
-  if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check (a repo run's result too)
-  if (task.kind === 'formation' || (task.formation && typeof task.formation === 'object')) return pullRunResult({ task, args, say: (m) => { if (!args.json) console.log(m); } }); // §56.9 R19
+  // §56.9 R19, t-1837 (SHOULD-1): a run's task first, a repo run's too, so its step task is refused before the repo path
+  if (task.kind === 'formation' || (task.formation && typeof task.formation === 'object')) return pullRunResult({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } });
+  if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check
   if (task.transport !== 'bundle') throw new OrbitError(`task ${taskId} is a v0.1 push task (no bundles); this Uplink pulls from bundles only`, { code: 'push_task', hint: 'its work branch stays in the factory; close the task with orbit close' });
   if (!task.bundles?.out) throw new OrbitError(`task ${taskId} is ${task.state} and has no out.bundle yet; nothing to pull`, { exitCode: 1 });
   const say = (m) => { if (!args.json) console.log(m); };

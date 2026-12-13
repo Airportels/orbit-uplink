@@ -1,0 +1,196 @@
+// orbit runs [--done | --all] [--limit N] [--station s] [--json] and orbit run <runId> [--station s] [--json] (§73.6, Uplink and
+// Mission Control 0.21.15, t-1801): the Formation runs the signed-in person sent, and one run as its page shows it. Read-only:
+// cancel, gates and decisions stay in the Console and orbit inbox / orbit answer.
+//
+// Both need the person's sign-in (person.json), as orbit inbox's items do: without it, exit 2 "orbit runs needs your sign-in: run
+// orbit login" (orbit run's says "orbit run"). orbit runs is listMyRuns (a person call from 0.21.15): below 0.21.15 (whoami's
+// `contract` when this device has a seat, else listMyRuns' 404 page) it says, exit 2, that this Mission Control lists runs per
+// Formation only (the Console's Runs tab). orbit run is getRun (0.20.0): below 0.21.15 it prints the run without 73.6's new fields
+// (settings, branches, landing, the steps' commits); a run the caller can't open is the one 404 body, in words (exit 1).
+// A run another identity of this device sent is marked [<session>] (§52.7's marks): MyRunRow.session for a run of this seat's.
+import { parseArgs } from '../args.js';
+import { readPerson, readSeat } from '../store.js';
+import { seatClient, personClient } from '../mc.js';
+import { getIdToken } from '../auth.js';
+import { OrbitError, McError } from '../errors.js';
+import { ownName } from '../session.js';
+import { stationFor } from './seat.js';
+import { atLeast } from './inbox.js';
+import { ctx } from '../platform.js';
+
+export const RUNS_MIN_CONTRACT = '0.21.15';
+export const RUNS_WORDS = Object.freeze({
+  signIn: (cmd) => `orbit ${cmd} needs your sign-in: run orbit login`,
+  tooOld: 'this Mission Control lists runs per Formation only (the Console\'s Runs tab)',
+  noFormations: 'this Mission Control has no Formations (they come with Mission Control 0.20.0)',
+});
+const RUNS_USAGE = 'usage: orbit runs [--done | --all] [--limit N] [--station s] [--json]';
+const RUN_USAGE = 'usage: orbit run <runId> [--station s] [--json]';
+const STATE_WORDS = { intake: 'Intake', running: 'Running', awaiting_approval: 'Waiting at a gate', escalated: 'Escalated', wrapping_up: 'Wrapping up', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+const METHOD_WORDS = { merge: 'merge commit', squash: 'squash', rebase: 'rebase', auto: 'merge, squash or rebase, as the repo allows' };
+const LANDING_WORDS = { merged: 'merged', pushed_main: 'pushed to the default branch', not_merged: 'not merged' };
+
+/** The person's client and station, or exit 2 in the words §73.6 gives. */
+async function signedIn(cmd, args) {
+  let person = null;
+  try { person = readPerson(); } catch { person = null; }
+  if (!person) throw new OrbitError(RUNS_WORDS.signIn(cmd), { code: 'not_signed_in', exitCode: 2 });
+  const stationId = stationFor(args, person);
+  let token;
+  try { token = await getIdToken(); } catch (e) {
+    if (e instanceof OrbitError && e.code === 'not_signed_in') throw new OrbitError(RUNS_WORDS.signIn(cmd), { code: 'not_signed_in', exitCode: 2 });
+    throw e;
+  }
+  return { person, stationId, mc: personClient(token) };
+}
+/** This device's seat (or null) and Mission Control's contract from whoami (null when there is no seat, or it didn't say). */
+async function seatAndContract() {
+  let seat = null;
+  try { seat = readSeat(); } catch { seat = null; }
+  if (!seat?.seatKey) return { seat, contract: null };
+  const contract = await seatClient(seat).call('whoami', {}).then((w) => (typeof w?.contract === 'string' ? w.contract : null), () => null);
+  return { seat, contract };
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+/** An ISO time as "MM-DD HH:MM" (this computer's time). */
+export function whenWords(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '?' : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+const hhmm = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '?' : `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+/** The round a step is on: its own Fail line's (or the line coming back to it) once one is used. */
+function roundWords(run) {
+  const id = run.currentStepId;
+  const row = (run.rounds ?? []).find((r) => (r.from === id || r.to === id) && r.used > 0);
+  return row ? ` (round ${row.used + 1} of ${row.max + 1})` : '';
+}
+/** A run's state and where it is: "Running: Review (round 2 of 3), Lapras". */
+export function stateWords(run) {
+  const s = STATE_WORDS[run.state] ?? run.state;
+  if (['running', 'awaiting_approval', 'escalated'].includes(run.state) && run.stepTitle) return `${s}: ${run.stepTitle}${run.state === 'running' ? roundWords(run) : ''}${run.seatName ? `, ${run.seatName}` : ''}`;
+  return s;
+}
+/** §52.7's mark: [<session>] for a run another identity of this device (this seat) sent. */
+function markOf(row, seat) {
+  if (!seat?.seatId || row.seatId !== seat.seatId || !row.session) return '';
+  const name = row.session.name ?? 'default';
+  return name === ownName() ? '' : ` [${name}]`;
+}
+/** One MyRunRow in one line: id, state (the current step and its Orbiter), the title, the Formation, when it started. */
+export function runLine(row, seat = null) {
+  return `${row.id}  ${stateWords(row)}  "${row.title}"  ${row.formationName ?? row.formationId}  ${whenWords(row.startedAt)}${markOf(row, seat)}`;
+}
+
+export async function runRuns(argv) {
+  const args = parseArgs(argv, { booleans: ['json', 'done', 'all'] });
+  if (args._.length) throw new OrbitError(RUNS_USAGE, { exitCode: 2 });
+  if (args.done && args.all) throw new OrbitError(`--done and --all don't go together\n${RUNS_USAGE}`, { exitCode: 2 });
+  let limit;
+  if (args.limit !== undefined) {
+    limit = Number(args.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new OrbitError(`--limit is a whole number from 1 to 100\n${RUNS_USAGE}`, { exitCode: 2 });
+  }
+  const { stationId, mc } = await signedIn('runs', args);
+  const { seat, contract } = await seatAndContract();
+  const tooOld = () => new OrbitError(RUNS_WORDS.tooOld, { code: 'mc_too_old', exitCode: 2, hint: contract ? `Mission Control ${contract}; orbit runs comes with 0.21.15` : 'orbit runs comes with Mission Control 0.21.15' });
+  if (contract && !atLeast(contract, RUNS_MIN_CONTRACT)) throw tooOld();
+  const filter = args.all ? 'all' : args.done ? 'done' : 'open';
+  let res;
+  try {
+    res = await mc.call('listMyRuns', { stationId, filter, ...(limit !== undefined && { limit }) });
+  } catch (e) {
+    if (e instanceof McError && e.code === 'http_404') throw tooOld();
+    throw e;
+  }
+  const runs = Array.isArray(res?.runs) ? res.runs : [];
+  if (args.json) { console.log(JSON.stringify({ stationId, filter, runs, ...(res?.next && { next: res.next }) })); return 0; }
+  const what = { open: 'open runs', done: 'ended runs', all: 'runs' }[filter];
+  if (!runs.length) {
+    console.log(`no ${what} you sent in ${stationId}${filter === 'open' ? ' (orbit runs --all lists the ended ones too)' : ''}`);
+    return 0;
+  }
+  console.log(`${what} you sent (${runs.length}${res?.next ? '+' : ''}), newest first:`);
+  for (const r of runs) console.log(`  ${runLine(r, seat)}`);
+  if (res?.next) console.log(`more: orbit runs${filter === 'open' ? '' : ` --${filter}`} --limit ${Math.min(100, runs.length + 50)}`);
+  console.log('one run: orbit run <runId>');
+  return 0;
+}
+
+/** RunSettings in words (§73.1): repo only, the PR, where the result lands. */
+export function settingsWords(sv) {
+  if (!sv || typeof sv !== 'object') return null;
+  const out = [];
+  if (sv.repoOnly) out.push('repo only');
+  const pr = sv.pr;
+  if (pr?.merge === 'branch_only') out.push(`no PR: the work stays on the run's branch${pr.pushMain ? '; the default branch is pushed to its tip at the end' : ''}`);
+  else if (pr) {
+    out.push(`PR opens ${pr.draft ? 'as a draft' : 'ready for review'}`);
+    out.push(pr.merge === 'self_merge' ? `merged at the end (${METHOD_WORDS[pr.method] ?? pr.method ?? 'auto'})${pr.selfMergeGate === 'warn' ? ' without a gate' : ''}` : 'a person merges it');
+  }
+  if (Array.isArray(sv.lowered) && sv.lowered.length) out.push(`stricter for ${sv.lowered.length} member${sv.lowered.length === 1 ? '' : 's'}`);
+  out.push(`result: ${sv.resultToGround ? 'Desk and the sending session' : 'Desk'}`);
+  return out.join(' · ');
+}
+/** RunDetail (getRun) as §73.6's sample; `sent` is the MyRunRow of a run this person sent, when listMyRuns found it. */
+export function runDetailLines(d, { sent = null, seat = null } = {}) {
+  const run = d.run ?? {};
+  const lines = [`${run.id} "${run.title}" · ${d.formation?.name ?? run.formationName ?? run.formationId}${d.formation?.archived ? ' (archived)' : ''} · ${stateWords(run)}`];
+  let from = '';
+  if (sent?.via === 'ground') from = seat?.seatId && sent.seatId === seat.seatId ? ` from this ${ctx().platform === 'darwin' ? 'Mac' : 'device'}${sent.session ? ` [${sent.session.name ?? 'default'}]` : ''}` : ' from another device of yours';
+  else if (sent?.via === 'web') from = ' from the Console';
+  lines.push(`sent by @${run.senderHandle ?? '?'}${from} · ${whenWords(run.startedAt)}${run.endedAt ? ` · ended ${whenWords(run.endedAt)}` : ''}`);
+  const where = [];
+  if (run.repo) {
+    where.push(`repo: ${run.repo}`);
+    if (run.repoBranch) where.push(`branch ${run.repoBranch}`);
+    if (run.prUrl) where.push(`PR ${run.prUrl}${run.settings?.pr?.draft ? ' (draft)' : ''}`);
+  } else {
+    where.push('works in: the Factory');
+    if (run.lineBranch) where.push(`line ${run.lineBranch}`);
+  }
+  if (run.resultBranch) where.push(`result branch ${run.resultBranch}`);
+  lines.push(where.join(' · '));
+  const sw = settingsWords(run.settings);
+  if (sw) lines.push(`settings: ${sw}`);
+  const steps = Array.isArray(d.steps) ? d.steps : [];
+  lines.push(steps.length ? 'steps:' : 'steps: none yet');
+  steps.forEach((s, i) => {
+    const time = s.to ? `${hhmm(s.from)}–${hhmm(s.to)}` : `since ${hhmm(s.from)}`;
+    const commit = (s.links ?? []).find((l) => l.label === 'commit' && typeof l.url === 'string');
+    const sha = commit ? commit.url.split('/').pop().slice(0, 12) : null;
+    lines.push(`  ${i + 1} ${s.stepTitle ?? s.stepId}  ${s.roleName || '?'}  ${s.seatName ?? s.seatId}  ${s.outcome}  ${time}${s.summary ? `  ${s.summary}` : ''}${sha ? `  commit ${sha}` : ''}${!sha && s.branch ? `  branch ${s.branch}` : ''}`);
+  });
+  const ended = ['done', 'failed', 'cancelled'].includes(run.state);
+  const rt = d.resultTask;
+  if (!rt) lines.push(ended ? 'result: none (the run ended without one)' : 'result: none yet');
+  else {
+    lines.push(`result: task ${rt.id} (${rt.state})${rt.title ? ` "${rt.title}"` : ''}`);
+    if (run.landing) lines.push(`landing: ${LANDING_WORDS[run.landing.state] ?? run.landing.state}${run.landing.sha ? ` at ${String(run.landing.sha).slice(0, 12)}` : ''}${run.landing.why ? ` (${run.landing.why})` : ''}${run.landing.allowed === false ? " · the run's settings didn't allow it" : ''}`);
+    else if (ended && run.repo && run.settings) lines.push('landing: none (the PR, if any, waits for a person)');
+    if (ended) lines.push(`bring it home: orbit pull ${rt.id}`);
+  }
+  return lines;
+}
+
+export async function runRun(argv) {
+  const args = parseArgs(argv, { booleans: ['json'] });
+  const runId = args._[0];
+  if (!runId || args._.length > 1) throw new OrbitError(RUN_USAGE, { exitCode: 2 });
+  const { person, stationId, mc } = await signedIn('run', args);
+  let d;
+  try {
+    d = await mc.call('getRun', { stationId, runId });
+  } catch (e) {
+    if (e instanceof McError && e.code === 'not_found') throw new OrbitError(`there is no run ${runId} you can open in ${stationId}: it isn't there, or it is a Formation's you aren't in and didn't send to [not_found]`, { code: 'not_found', exitCode: 1, hint: 'orbit runs lists the runs you sent; --station <s> for another station' });
+    if (e instanceof McError && e.code === 'http_404') throw new OrbitError(RUNS_WORDS.noFormations, { code: 'mc_too_old', exitCode: 1 });
+    throw e;
+  }
+  const { seat, contract } = await seatAndContract();
+  let sent = null; // best effort: where the run was sent from (MyRunRow.via, seatId, session), for a run this person sent
+  if (d?.run?.senderHandle && d.run.senderHandle === person.handle && (!contract || atLeast(contract, RUNS_MIN_CONTRACT))) {
+    sent = await mc.call('listMyRuns', { stationId, filter: 'all', limit: 100 }).then((r) => (r?.runs ?? []).find((x) => x.id === d.run.id) ?? null, () => null);
+  }
+  if (args.json) { console.log(JSON.stringify({ ...d, ...(sent && { sent: { via: sent.via, seatId: sent.seatId, ...(sent.session && { session: sent.session }) } }) })); return 0; }
+  for (const l of runDetailLines(d, { sent, seat })) console.log(l);
+  return 0;
+}

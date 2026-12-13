@@ -2,7 +2,8 @@
 //            [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/] [--install-cmd c] [--test-cmd c])
 //            [--space <spaceId>] [--review-by x] [--json]
 // orbit send --resume <taskId> [--repo <path>] [--json]
-// orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
+// orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--result here|desk] [--json]
+// orbit send --formation <name> [--repo owner/name] [--space <spaceId>] [--result here|desk] --check [--json]
 // orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
 // orbit send --help
 // §32.1 line 9 (v0.12.0, the manager's R1): `--space <spaceId>` names the station (a space, §25) the task lives in: createTask takes
@@ -44,6 +45,17 @@
 // detached HEAD's too) are refused before any call: the Orbiter starts from the repo on GitHub and would never see them. Anywhere
 // else the brief goes alone. The answer's target is printed ("Goes to Owner/name (branch …)"). A Factory send to a repo_only
 // Orbiter (409 repo_only) gets a hint naming --to-repo (errors.js workTargetHint).
+// §73.2, §73.5 (Uplink and Mission Control 0.21.15, t-1801): a Formation send reads whoami's `contract` first (Mission Control's
+// version). `--result here|desk` sends createTask's formation.resultToGround (true: the run's result is this session's task as well
+// as the Desk's; false: the Desk only), only from 0.21.15: below it, exit 2 before the send, in CONTROL_WORDS.result. From 0.21.15,
+// with the person's sign-in (orbit login, as orbit inbox reads items), the ready check runs before createTask: listFormations finds the
+// Formation by name, checkFormationSend { formationId, repo?, spaceId?, resultToGround? } answers FormationReadiness, and the "Ready
+// check" block prints the members (name · role · state · repo), where it works, the PR, where the result lands and each item. A block
+// refuses before createTask (exit 2) in words naming what and who (READY_WORDS); waits print and the send goes on. `--check` prints the
+// block and sends nothing (exit 0 when ok, else 1). Not signed in, another person's sign-in, Mission Control below 0.21.15 (or without
+// the call), or a check that fails: one line, "ready check skipped: <why>", and the send goes on as before (--check then exits 1). The
+// new refusals of the send (formation_repo_only, pick_repo, member_too_old, no_writer, self_merge_needs_gate, …) read in words
+// (FORMATION_WORDS).
 import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -56,12 +68,14 @@ import { resolveSendRefs, lineFor } from '../repo.js';
 import { putBundle } from '../bundle.js';
 import { isGitRepo, repoRoot, isClean, originRepo, sameRepo, unpushedOnHead, githubRepoOf } from '../git.js';
 import { completeSeat } from './seat.js';
+import { atLeast } from './inbox.js';
+import { ownName } from '../session.js';
 
 const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
-const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--json]';
+const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--result here|desk] [--check] [--json]';
 export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject <name> | --repo <path> --project <name>) [options]
        orbit send --resume <taskId> [--repo <path>]
-       orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]
+       orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>] [--result here|desk] [--check]
 
   --title "…"           the task's title (≤ 120 characters)
   --brief-file <f>      the brief, from a file (or --brief "…"; default: the title)
@@ -83,9 +97,15 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
                         orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --project,
                         --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd; --repo is then one of
                         the Formation's repos, as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.
-                        Nothing is built or uploaded. The run's gates and questions come to your inbox; its result comes to
-                        this session (a ring, and orbit inbox lists it as a result row: orbit pull <taskId> brings the work
-                        home) and to the Desk, where you accept it
+                        Nothing is built or uploaded. The run's gates and questions come to your inbox; a run's result comes
+                        to your Desk, and to this session when the Formation (or --result here) says so (a ring, and orbit
+                        inbox lists it: orbit pull <taskId> brings the work home; accept it on the Desk, or with orbit close
+                        <taskId> from this session)
+  --result here|desk    with --formation (Mission Control 0.21.15): here makes the run's result this session's task as well
+                        as the Desk's; desk sends it to the Desk only. Without it, the Formation's own setting decides
+  --check               with --formation (Mission Control 0.21.15, signed in): print the ready check (who is on the team, where
+                        it works, the PR, where the result lands, what blocks or waits) and send nothing; exit 0 when ready.
+                        Every Formation send runs the same check first: a block stops it before anything is sent
   --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run)
 
   The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
@@ -378,7 +398,32 @@ export const FORMATION_WORDS = Object.freeze({
   bad_repo: (name, _d, repo) => [`${repo ?? 'that repo'} isn't one of the Formation "${name}"'s repos (or it is being removed)`, "the Formation's Repos tab in the Console lists them; leave --repo out for a factory run"],
   not_attached_everywhere: (name, d, repo) => [`${repo ?? 'that repo'} isn't attached to every member of the Formation "${name}" yet${Array.isArray(d.waiting) && d.waiting.length ? `: still waiting for ${d.waiting.join(', ')}` : ''}`, "the station's owner attaches it (Settings → Repos); send again once it is, or leave --repo out"],
   too_many_open: () => ['you have as many open tasks and runs as a person may have (each run counts as one)', 'close or cancel one first'],
+  // §73.3, §73.4, §73.5 (Mission Control 0.21.15): the send's new refusals, and the ready check's other block codes
+  formation_repo_only: (name, d) => [Array.isArray(d.repos) && d.repos.length
+    ? `the Formation "${name}" works on its repos only: a run of it never works in the Factory. Name one of ${d.repos.join(', ')} with --repo`
+    : `the Formation "${name}" works on its repos only and has no repo yet`, 'its managers add a repo (the Repos tab in the Console), or turn "Work on the repo only" off'],
+  pick_repo: (name, d) => [`the Formation "${name}" works on its repos only and has several${Array.isArray(d.repos) && d.repos.length ? ` (${d.repos.join(', ')})` : ''}: name the one this run works in with --repo`, "the Formation's Repos tab in the Console lists them"],
+  member_too_old: (name, d) => [`${listWords(namesIn(d))} ${namesIn(d).length === 1 ? 'runs' : 'run'} an Uplink below ${d.needs ?? '0.21.15'}, which this run of "${name}" needs`, `${namesIn(d).length === 1 ? 'it updates' : 'they update'} first (orbit orbiters update <id>, or at the next session start); then send again`],
+  no_writer: (name, d) => [`no member of ${listWords(Array.isArray(d.roles) ? d.roles : [])} in "${name}" may push to the run's repo${namesIn(d).length ? ` (${listWords(namesIn(d))} ${namesIn(d).length === 1 ? 'has' : 'have'} read access there)` : ''}`, "the Orbiter's holder (or the station's owner) gives it push access to the repo, or the Formation's managers add a member who has it"],
+  self_merge_needs_gate: (name, d) => [`the Formation "${name}" merges a run's PR at the end only after a person's OK, but ${linesWords(d.lines)} into End ${Array.isArray(d.lines) && d.lines.length === 1 ? 'has' : 'have'} no gate`, 'its managers put a gate on every line into End, or allow the merge without a gate (the Settings tab in the Console)'],
+  member_repo_only: (name, d) => [`${listWords(namesIn(d))} in "${name}" ${namesIn(d).length === 1 ? 'takes' : 'take'} repo work only, so the run can't work in the Factory`, "name one of the Formation's repos with --repo"],
+  member_factory_only: (name, d, repo) => [`${listWords(namesIn(d))} in "${name}" ${namesIn(d).length === 1 ? 'sends' : 'send'} work to the Factory only, so the run can't work in ${repo ?? 'a repo'}`, 'send without --repo, or the holder changes Where work goes'],
+  already_retired: () => ['your web seat is retired, so Mission Control takes no run from you', 'ask an admin of your organisation'],
 });
+/** details.names (else the members' names) of a refusal or a ready item. */
+const namesIn = (d) => (Array.isArray(d?.names) ? d.names : Array.isArray(d?.members) ? d.members.map((m) => (typeof m === 'string' ? m : m?.name ?? m?.seatId)).filter(Boolean) : []);
+/** "a", "a and b", "a, b and c". */
+const listWords = (xs) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
+/** §73.4's details.lines (each a line into End with no gate) in words. */
+function linesWords(lines) {
+  if (!Array.isArray(lines) || !lines.length) return 'a line';
+  const one = (l) => {
+    if (typeof l === 'string') return l;
+    const t = l?.stepTitle ?? l?.stepId ?? 'a step';
+    return l?.conn === 'no_pass' ? `${t} (no Pass line)` : l?.conn === 'fail' ? `${t}'s Fail line` : l?.conn === 'outcome' ? `${t}'s outcome ${Number.isInteger(l.n) ? l.n + 1 : ''}`.trim() : `${t}'s Pass line`;
+  };
+  return listWords(lines.map(one));
+}
 /** A createTask refusal of a Formation send → an OrbitError in plain words (exit 1), or the error as it came. */
 function formationRefusal(e, { name, repo, space }) {
   if (!(e instanceof McError)) return e;
@@ -409,7 +454,15 @@ function formationInput(args) {
   if (args.brief !== undefined && args['brief-file'] !== undefined) throw usage('give the brief once: --brief-file or --brief, not both');
   if (args.resume !== undefined) throw usage('--resume finishes an interrupted Orbiter send; a Formation send uploads nothing');
   const repo = args.repo === undefined ? null : formationRepoOf(args.repo);
+  let resultToGround; // §73.2: --result here|desk
+  if (args.result !== undefined) {
+    const v = args.result === true ? '' : String(args.result).trim().toLowerCase();
+    if (v !== 'here' && v !== 'desk') throw usage('--result is here (this session and the Desk) or desk (the Desk only)');
+    resultToGround = v === 'here';
+  }
+  const check = Boolean(args.check);
   const title = args.title && args.title !== true ? String(args.title).trim() : '';
+  if (check && !title && args.brief === undefined && args['brief-file'] === undefined) return { name, repo, title: null, brief: null, resultToGround, check }; // --check sends nothing
   if (!title) throw usage('missing --title');
   if (cps(title) > RUN_TITLE_MAX) throw new OrbitError(`title is ${cps(title)} characters; the limit is ${RUN_TITLE_MAX}`, { exitCode: 2 });
   let brief;
@@ -418,16 +471,26 @@ function formationInput(args) {
   else brief = title;
   if (!brief.trim()) throw usage('the brief is empty');
   if (cps(brief) > BRIEF_MAX) throw new OrbitError(`brief is ${cps(brief)} characters; the limit is 20,000`, { exitCode: 2 });
-  return { name, repo, title, brief };
+  return { name, repo, title, brief, resultToGround, check };
 }
-/** orbit send --formation: createTask { formation } → the run id and "intake". */
+/** orbit send --formation: whoami's contract, the ready check (§73.5), then createTask { formation } → the run id and "intake". */
 async function sendFormation({ args, space, say }) {
-  const { name, repo, title, brief } = formationInput(args);
+  const { name, repo, title, brief, resultToGround, check } = formationInput(args);
   const seat = await completeSeat(requireSeat());
   const mc = seatClient(seat);
+  const contract = await mc.call('whoami', {}).then((w) => (typeof w?.contract === 'string' ? w.contract : null), () => null);
+  const control = atLeast(contract, CONTROL_MIN_CONTRACT);
+  if (resultToGround !== undefined && !control) throw new OrbitError(CONTROL_WORDS.result, { code: 'mc_too_old', exitCode: 2 }); // §73.2: before the send
+  const ready = await readyCheck({ seat, contract, control, name, repo, space, resultToGround, say: args.json && !check ? () => {} : say });
+  if (check) {
+    if (args.json) console.log(JSON.stringify(ready.readiness ? { ready: ready.readiness.ok === true, readiness: ready.readiness } : { ready: false, skipped: ready.skipped }));
+    else say(ready.readiness ? (ready.readiness.ok ? 'ready: a send would go (nothing was sent: --check)' : 'not ready: a send would be refused (nothing was sent: --check)') : 'nothing was sent (--check)');
+    return ready.readiness?.ok === true ? 0 : 1;
+  }
+  if (ready.blocks?.length) throw readyRefusal(ready, { name, repo });
   let created;
   try {
-    created = await mc.call('createTask', { formation: { name, ...(repo && { repo }) }, title, brief, ...(space !== undefined && { spaceId: space }) });
+    created = await mc.call('createTask', { formation: { name, ...(repo && { repo }), ...(control && resultToGround !== undefined && { resultToGround }) }, title, brief, ...(space !== undefined && { spaceId: space }) });
   } catch (e) { throw formationRefusal(e, { name, repo, space }); }
   if (!created?.runId) throw new OrbitError('Mission Control answered the Formation send without a run: it speaks a contract below 0.20.0', { code: 'mc_too_old', exitCode: 1, hint: 'Formations come with Mission Control 0.20.0; send to an Orbiter meanwhile (orbit send <orbiterId> …)' });
   const state = created.state ?? 'intake';
@@ -437,8 +500,132 @@ async function sendFormation({ args, space, say }) {
   if (repo) say(`repo: ${repo}`);
   say(`runId: ${created.runId}`);
   say(`state: ${state}`);
-  say('next: its orchestrator takes it in. Its gates and questions come to your inbox (orbit inbox), and the result to your Desk.');
+  say(`next: its orchestrator takes it in. Its gates and questions come to your inbox (orbit inbox), and the result to your Desk${ready.readiness?.result?.ground ? ' and to this session (orbit inbox lists it; orbit close <taskId> accepts it here)' : ''}.`);
   return 0;
+}
+
+// ── §73.5: the ready check before a Formation send (Mission Control 0.21.15) ──
+export const CONTROL_MIN_CONTRACT = '0.21.15';
+export const CONTROL_WORDS = Object.freeze({
+  result: '--result needs Mission Control 0.21.15: this one sends the result to your Desk only.',
+});
+const READY_CHECK_MS = 10_000;
+const STATE_WORDS = { idle: 'idle', on_step: 'on a step', asleep: 'asleep' };
+const REPO_STATE_WORDS = { attached: 'attached', pending: 'attach pending', missing: 'not attached' };
+const LOWERED_WHAT = { pr: "the run's PR", draft: 'a draft PR', merge: 'the merge at the end', pushMain: 'the push to the default branch' };
+const LOWERED_WHY = { setting: 'its own setting for the repo', access: 'its read access to the repo', uplink: 'its Uplink is below 0.21.15' };
+/**
+ * One `lowered` entry in words (§73.5). A whole entry: "<what> <from> → <to>, for <member> (<why>)". A hidden one (V955: the
+ * caller may not open that Orbiter, so `to` and `why` are null): "<what> <from> lowered by its own setting, for <member>",
+ * never naming the setting.
+ */
+export function loweredWords(l, members) {
+  const who = (members ?? []).find((m) => m.seatId === l.seatId)?.name ?? l.seatId;
+  const head = `${LOWERED_WHAT[l.what] ?? l.what} ${l.from === null || l.from === undefined ? '' : `${l.from} `}`;
+  if ((l.to === null || l.to === undefined) && (l.why === null || l.why === undefined)) return `${head}lowered by its own setting, for ${who}`;
+  return `${head}→ ${l.to ?? '?'}, for ${who}${l.why === null || l.why === undefined ? '' : ` (${LOWERED_WHY[l.why] ?? l.why})`}`;
+}
+/** A ready item's members as "Name (Role)", the role from the readiness' members. */
+const whoOf = (item, members) => (Array.isArray(item.members) ? item.members : []).map((x) => {
+  const m = (members ?? []).find((y) => y.seatId === x.seatId);
+  return `${x.name ?? m?.name ?? x.seatId}${m?.role ? ` (${m.role})` : ''}`;
+});
+const isAre = (n) => (n === 1 ? 'is' : 'are');
+/** §73.5's items in words a person can act on, naming what and who: code → (item, { name, repo, who, r }) → words. */
+export const READY_WORDS = Object.freeze({
+  already_retired: () => 'your web seat is retired, so Mission Control takes no run from you: ask an admin of your organisation.',
+  formation_archived: (_i, c) => `the Formation "${c.name}" is archived: it takes no new work.`,
+  no_map: (i, c) => (Array.isArray(i.roles) && i.roles.length ? `no member of "${c.name}" holds the role${i.roles.length === 1 ? '' : 's'} ${listWords(i.roles)} yet: its managers add one, then send again.` : `the Formation "${c.name}" has no map yet: its managers save one, then send again.`),
+  too_many_open: () => 'you have as many open tasks and runs as a person may have (each run counts as one): close or cancel one, then send again.',
+  too_many_open_here: () => 'that station (space) has as many open tasks as it may: close one there, or send to another station.',
+  station_archived: () => 'that station (space) is archived: it takes no new work.',
+  // t-2242: Mission Control's bad_repo item names the Formation's own repos (the ones to pick from, as pick_repo's), never the
+  // repo asked: that one is the send's own --repo. t-2260 (NIT-3): with none of them live (none yet, or each one's removal asked),
+  // there is none to name. t-2274 (NIT-1): the item can't tell "not one of" from "being removed", so a manager adds *a* repo (never
+  // "adds it": one being removed is still the Formation's), and the Factory is offered only when the readiness says Work on the
+  // repo only is off (a repo-only Formation refuses a send with no repo: formation_repo_only)
+  bad_repo: (i, c) => (Array.isArray(i.repos) && i.repos.length
+    ? `${c.repo ?? 'that repo'} isn't one of the Formation "${c.name}"'s repos (or it is being removed): name one of ${listWords(i.repos)} with --repo, or leave --repo out.`
+    : `${c.repo ?? 'that repo'} isn't one of the Formation "${c.name}"'s repos (or it is being removed), and it has no other repo: a manager adds a repo to the Formation (its Repos tab)${c.r.settings?.repoOnly === false ? ', or leave --repo out to work in the Factory' : ''}.`),
+  formation_repo_only: (i, c) => (Array.isArray(i.repos) && i.repos.length ? `"${c.name}" works on its repos only, never in the Factory: name one of ${listWords(i.repos)} with --repo.` : `"${c.name}" works on its repos only and has no repo yet: its managers add one, then send again.`),
+  pick_repo: (i, c) => `"${c.name}" works on its repos only and has several: name the one this run works in with --repo (${listWords(i.repos ?? [])}).`,
+  not_attached_everywhere: (i, c) => `${(i.repos ?? [])[0] ?? c.repo ?? 'the repo'} isn't attached on ${listWords(c.who)} yet: the owner attaches it, then send again.`,
+  member_repo_only: (_i, c) => `${listWords(c.who)} ${c.who.length === 1 ? 'takes' : 'take'} repo work only: name one of the Formation's repos with --repo.`,
+  member_factory_only: (_i, c) => `${listWords(c.who)} ${c.who.length === 1 ? 'sends' : 'send'} work to the Factory only: send without --repo, or the holder changes Where work goes.`,
+  member_too_old: (i, c) => `${listWords(c.who)} ${c.who.length === 1 ? 'runs' : 'run'} an Uplink below ${i.details?.needs ?? '0.21.15'}, which this run needs: ${c.who.length === 1 ? 'it updates' : 'they update'} first (orbit orbiters update <id>), then send again.`,
+  no_writer: (i, c) => `no member of ${listWords(i.roles ?? [])} may push to ${c.repo ?? 'the repo'}${c.who.length ? `: ${listWords(c.who)} ${c.who.length === 1 ? 'has' : 'have'} read access there` : ''}. The holder or the station's owner gives push access, then send again.`,
+  self_merge_needs_gate: (i) => `the Formation merges a run's PR at the end only after a person's OK, but ${linesWords(i.details?.lines)} into End ${(i.details?.lines ?? []).length === 1 ? 'has' : 'have'} no gate: its managers add one, or allow the merge without a gate.`,
+  orchestrator_asleep: (i, c) => `the orchestrator ${listWords(c.who)} is asleep: ${i.details?.wake === 'auto' ? 'automatic wake starts it' : 'the run waits until it is back'}.`,
+  member_asleep: (_i, c) => `${listWords(c.who)} ${isAre(c.who.length)} asleep: a step for ${c.who.length === 1 ? 'it' : 'them'} waits until ${c.who.length === 1 ? 'it is' : 'they are'} back.`,
+  member_busy: (_i, c) => `${listWords(c.who)} ${isAre(c.who.length)} on another run's step: a step for ${c.who.length === 1 ? 'it' : 'them'} queues.`,
+  pr_lowered: (i, c) => `the run's PR is stricter than the Formation's: ${(i.details?.lowered ?? c.r.lowered ?? []).map((l) => loweredWords(l, c.r.members)).join('; ') || 'lowered'}.`,
+  factory_has_repo: (i) => `Without a repo, the work stays in the Factory: name one of ${listWords(i.repos ?? [])} with --repo to work there.`,
+  self_merge_no_gate: (i) => `a passing run merges its PR with no person's OK: ${linesWords(i.details?.lines)} into End ${(i.details?.lines ?? []).length === 1 ? 'has' : 'have'} no gate.`,
+  push_main: () => 'at the end the run pushes the default branch to its tip: no PR, no checks.',
+});
+export function readyItemWords(item, r, { name, repo } = {}) {
+  const words = READY_WORDS[item?.code];
+  const c = { name, repo: r?.target?.repo ?? repo ?? null, who: whoOf(item ?? {}, r?.members), r: r ?? {} };
+  return words ? words(item, c) : `${item?.code ?? 'unknown'}${c.who.length ? ` (${listWords(c.who)})` : ''}.`;
+}
+/** The run's PR as the readiness says it (RunSettings.pr), in words. */
+function prWords(pr) {
+  if (!pr) return null;
+  if (pr.merge === 'branch_only') return `none: the work stays on the run's branch${pr.pushMain ? '; at the end the default branch is pushed to its tip' : ''}`;
+  const opens = `the first writing step opens it${pr.draft ? ' as a draft' : ' ready for review'}`;
+  if (pr.merge === 'self_merge') return `${opens}; merged at the end (${pr.method === 'auto' ? 'merge, squash or rebase, as the repo allows' : pr.method})${pr.selfMergeGate === 'warn' ? ', without a gate' : " after a person's OK"}`;
+  return `${opens}; a person merges it`;
+}
+/** The "Ready check" block (§73.5): members, where it works, the PR, where the result lands, then every item. */
+export function readyLines(r, { name, repo } = {}) {
+  const lines = [`Ready check: ${r.ok ? 'ready' : 'not ready'}${name ? ` (${name})` : ''}`];
+  lines.push('  members:');
+  for (const m of r.members ?? []) lines.push(`    ${m.name ?? m.seatId} · ${m.role || (m.isOrchestrator ? 'Orchestrator' : '?')} · ${STATE_WORDS[m.state] ?? m.state}${m.state === 'asleep' && m.wake === 'auto' ? ' (wakes by itself)' : ''} · ${m.repo === null || m.repo === undefined ? 'Factory' : REPO_STATE_WORDS[m.repo] ?? m.repo}${m.uplinkOk === false ? ` · Uplink ${m.uplink ?? '?'} too old` : ''}`);
+  const t = r.target ?? {};
+  if (t.kind === 'repo') lines.push(`  works in: ${t.repo}, on the run's own branch ${t.branch ?? 'orbit/<runId>-<slug>'}${t.repoOnly ? ' (repo only: nothing of the work goes to the Factory)' : ''}`);
+  else if (t.kind === 'pick') lines.push(Array.isArray(t.repos) && t.repos.length ? `  works in: one of ${listWords(t.repos)}: name it with --repo` : "  works in: none of the Formation's repos yet: a manager adds one (its Repos tab)"); // t-2260: MC's pick on a repo error
+  else lines.push(`  works in: the Factory (no repo)${Array.isArray(t.repos) && t.repos.length ? `; the Formation's repos: ${t.repos.join(', ')}` : ''}`);
+  const pr = prWords(r.pr);
+  if (pr) lines.push(`  PR: ${pr}`);
+  lines.push(`  result lands: your Desk${r.result?.ground ? `, and this session (${ownName()})` : ''}`);
+  for (const i of r.items ?? []) lines.push(`  ${i.level === 'block' ? 'block' : 'wait'}: ${readyItemWords(i, r, { name, repo })} [${i.code}]`);
+  return lines;
+}
+/**
+ * §73.5: the ready check, with the person's sign-in, from Mission Control 0.21.15. → { readiness, blocks } when it ran (blocks: its
+ * block items), or { skipped: why } after printing "ready check skipped: <why>". A refusal of the check itself (the Formation's 404,
+ * 403 not_allowed) is the send's own refusal, in FORMATION_WORDS. Never a stack trace: anything else is a skip.
+ */
+async function readyCheck({ seat, contract, control, name, repo, space, resultToGround, say }) {
+  const skip = (why) => { say(`ready check skipped: ${why}`); return { skipped: why }; };
+  if (!control) return skip(contract ? `Mission Control ${contract} has none (it comes with 0.21.15)` : "Mission Control didn't say its version (whoami)");
+  let person = null;
+  try { person = readPerson(); } catch { person = null; }
+  if (!person) return skip("you aren't signed in on this device (orbit login)");
+  if (seat.handle && person.handle && seat.handle !== person.handle) return skip(`this device is signed in as @${person.handle}, not as this seat's @${seat.handle}`);
+  let pc;
+  try { pc = personClient(await getIdToken({ timeoutMs: READY_CHECK_MS }), { timeoutMs: READY_CHECK_MS }); } catch (e) { return skip(`your sign-in can't be used now (${e.message}): orbit login`); }
+  let readiness;
+  try {
+    const list = await pc.call('listFormations', { stationId: seat.stationId });
+    const f = (Array.isArray(list) ? list : []).find((x) => typeof x?.name === 'string' && x.name.toLowerCase() === name.toLowerCase() && !x.archivedAt);
+    if (!f) { const [msg, hint] = FORMATION_WORDS.not_found(name); throw new OrbitError(`${msg} [not_found]`, { code: 'not_found', exitCode: 1, hint }); }
+    readiness = await pc.call('checkFormationSend', { stationId: seat.stationId, formationId: f.id, ...(repo && { repo }), ...(space !== undefined && { spaceId: space }), ...(resultToGround !== undefined && { resultToGround }) });
+  } catch (e) {
+    if (e instanceof OrbitError && !(e instanceof McError)) throw e;
+    if (e instanceof McError && ['not_found', 'not_allowed'].includes(e.code)) throw formationRefusal(e, { name, repo, space });
+    if (e instanceof McError && e.code === 'http_404') return skip(`this Mission Control has no ready check (${contract})`);
+    return skip(`Mission Control didn't answer it (${e.message})`);
+  }
+  if (!readiness || typeof readiness !== 'object' || !Array.isArray(readiness.items)) return skip('Mission Control answered it in a shape this Uplink does not know');
+  for (const l of readyLines(readiness, { name, repo })) say(l);
+  return { readiness, blocks: readiness.items.filter((i) => i.level === 'block') };
+}
+/** A ready check's blocks → the refusal before createTask (exit 2): the first block's words, naming what and who. */
+function readyRefusal(ready, { name, repo }) {
+  const [first, ...more] = ready.blocks;
+  const words = readyItemWords(first, ready.readiness, { name, repo });
+  return new OrbitError(`${words}${more.length ? ` (and ${more.length} more: see the ready check above)` : ''} Nothing was sent. [${first.code}]`, { code: first.code, exitCode: 2 });
 }
 
 // ── §60.8: orbit send <orbiter> --to-repo ──
@@ -542,7 +729,7 @@ async function sendToRepo({ args, space, say }) {
 }
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help'], aliases: { h: 'help' } });
+  const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help', 'check'], aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
   const say = (m) => { if (!args.json) console.log(m); };
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
@@ -550,6 +737,7 @@ export async function run(argv) {
   const space = args.space !== undefined ? String(args.space).trim() : undefined;
   if (args['to-repo'] !== undefined) return sendToRepo({ args, space, say }); // §60.8: its usage and clone checks come before any call
   if (args.formation !== undefined) return sendFormation({ args, space, say }); // §56.9: its usage checks come before the seat's first call
+  if (args.result !== undefined || args.check) throw new OrbitError(`--${args.check ? 'check' : 'result'} goes with --formation: it is about a Formation run\nusage: ${FORMATION_USAGE}`, { exitCode: 2 }); // §73.2, §73.5
   const seat = await completeSeat(requireSeat()); // a seat enrolled while whoami was down has no station yet
   const mc = seatClient(seat);
   if (args.resume && args.resume !== true) return resume({ args, seat, mc, say });
