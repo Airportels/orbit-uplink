@@ -366,11 +366,15 @@ const REPO_FORMS = 'owner/name, https://github.com/owner/name (with .git or a tr
  * the repo attached to them, never in this device's clone. An owner/name that is also a folder here says so (t-0830), and any other
  * URL (another host, a page under the repo, http, ssh://) names the forms taken.
  */
+/** t-2410 (UL-0217 NIT-1): bad_repo's hint on the paths that don't know the Formation's settings (the local --repo checks, and
+ *  createTask's refusal when the ready check was skipped): leaving --repo out works in the Factory only when the Formation isn't
+ *  repo-only, so the words hold either way. */
+export const BAD_REPO_HINT = "the Formation's Repos tab in the Console lists them; or leave --repo out (a Formation that works on its repos only then picks its one repo, or asks you to name one)";
 export function formationRepoOf(v) {
   if (v === true || String(v).trim() === '') throw new OrbitError(`--repo needs one of the Formation's repos, as owner/name\nusage: ${FORMATION_USAGE}`, { exitCode: 2 });
   const raw = String(v).trim();
-  const local = () => new OrbitError(`--repo ${raw} looks like a local path: with --formation, --repo names one of the Formation's repos on GitHub, as ${REPO_FORMS} (its members work in the copy attached to them)`, { code: 'bad_repo', exitCode: 2, hint: 'the Formation\'s Repos tab in the Console lists them; leave --repo out for a factory run' });
-  const notAForm = () => new OrbitError(`--repo ${raw} isn't a form --formation takes: give one of the Formation's repos as ${REPO_FORMS}`, { code: 'bad_repo', exitCode: 2, hint: 'the Formation\'s Repos tab in the Console lists them; leave --repo out for a factory run' });
+  const local = () => new OrbitError(`--repo ${raw} looks like a local path: with --formation, --repo names one of the Formation's repos on GitHub, as ${REPO_FORMS} (its members work in the copy attached to them)`, { code: 'bad_repo', exitCode: 2, hint: BAD_REPO_HINT });
+  const notAForm = () => new OrbitError(`--repo ${raw} isn't a form --formation takes: give one of the Formation's repos as ${REPO_FORMS}`, { code: 'bad_repo', exitCode: 2, hint: BAD_REPO_HINT });
   for (const re of [REPO_URL_RE, REPO_SSH_RE]) {
     const url = re.exec(raw);
     if (url && url[2] && url[2] !== '.' && url[2] !== '..' && url[2].replace(/\.git$/i, '')) return `${url[1]}/${url[2].replace(/\.git$/i, '')}`;
@@ -387,6 +391,9 @@ export function formationRepoOf(v) {
   }
   return raw;
 }
+/** t-2517 (UL-0217 review NIT-1): not_attached_everywhere's hint. It never says "leave --repo out": on a repo-only Formation that
+ *  picks the same repo (or asks for one) and gets the same refusal, and this path doesn't know repoOnly. */
+export const NOT_ATTACHED_HINT = "the station's owner attaches it (Settings → Repos); send again once it is";
 /** createTask { formation }'s refusals (56.7, sendToFormation's checks) in plain words: code → (name, details, repo) → [words, hint]. */
 export const FORMATION_WORDS = Object.freeze({
   not_found: (name) => [`there's no Formation called "${name}" that you can send to in this station`, 'the Console lists your Formations (Formations); a person Formation takes work from its owner only'],
@@ -395,8 +402,8 @@ export const FORMATION_WORDS = Object.freeze({
   no_map: (name, d) => [Array.isArray(d.roles) && d.roles.length
     ? `the Formation "${name}" can't take work yet: no member holds the role${d.roles.length === 1 ? '' : 's'} ${d.roles.join(', ')}`
     : `the Formation "${name}" can't take work yet: it has no map`, 'its managers finish it in the Console (Formations): a map, and a member for every role on it'],
-  bad_repo: (name, _d, repo) => [`${repo ?? 'that repo'} isn't one of the Formation "${name}"'s repos (or it is being removed)`, "the Formation's Repos tab in the Console lists them; leave --repo out for a factory run"],
-  not_attached_everywhere: (name, d, repo) => [`${repo ?? 'that repo'} isn't attached to every member of the Formation "${name}" yet${Array.isArray(d.waiting) && d.waiting.length ? `: still waiting for ${d.waiting.join(', ')}` : ''}`, "the station's owner attaches it (Settings → Repos); send again once it is, or leave --repo out"],
+  bad_repo: (name, _d, repo) => [`${repo ?? 'that repo'} isn't one of the Formation "${name}"'s repos (or it is being removed)`, BAD_REPO_HINT],
+  not_attached_everywhere: (name, d, repo) => [`${repo ?? 'that repo'} isn't attached to every member of the Formation "${name}" yet${Array.isArray(d.waiting) && d.waiting.length ? `: still waiting for ${d.waiting.join(', ')}` : ''}`, NOT_ATTACHED_HINT],
   too_many_open: () => ['you have as many open tasks and runs as a person may have (each run counts as one)', 'close or cancel one first'],
   // §73.3, §73.4, §73.5 (Mission Control 0.21.15): the send's new refusals, and the ready check's other block codes
   formation_repo_only: (name, d) => [Array.isArray(d.repos) && d.repos.length
@@ -414,13 +421,17 @@ export const FORMATION_WORDS = Object.freeze({
 const namesIn = (d) => (Array.isArray(d?.names) ? d.names : Array.isArray(d?.members) ? d.members.map((m) => (typeof m === 'string' ? m : m?.name ?? m?.seatId)).filter(Boolean) : []);
 /** "a", "a and b", "a, b and c". */
 const listWords = (xs) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
-/** §73.4's details.lines (each a line into End with no gate) in words. */
+/** §73.4's details.lines (each a line into End with no gate) in words, read in Mission Control's shape (formations/settings.js
+ *  ungatedEndLines: { from, title, via: pass | fail | outcome, outcome?, implicit? }) and worded as its linesWords words them:
+ *  "Build's Fail line", "Test (no Pass line: it goes to End)", "Ready?'s No outcome", "Ship's Pass line" (t-2410, UL-0217 SHOULD-1). */
 function linesWords(lines) {
   if (!Array.isArray(lines) || !lines.length) return 'a line';
   const one = (l) => {
     if (typeof l === 'string') return l;
-    const t = l?.stepTitle ?? l?.stepId ?? 'a step';
-    return l?.conn === 'no_pass' ? `${t} (no Pass line)` : l?.conn === 'fail' ? `${t}'s Fail line` : l?.conn === 'outcome' ? `${t}'s outcome ${Number.isInteger(l.n) ? l.n + 1 : ''}`.trim() : `${t}'s Pass line`;
+    const t = l?.title || l?.from || 'a step';
+    if (l?.via === 'outcome') return typeof l.outcome === 'string' && l.outcome ? `${t}'s ${l.outcome} outcome` : `${t}'s outcome`;
+    if (l?.via === 'fail') return `${t}'s Fail line`;
+    return l?.implicit ? `${t} (no Pass line: it goes to End)` : `${t}'s Pass line`;
   };
   return listWords(lines.map(one));
 }
@@ -544,8 +555,10 @@ export const READY_WORDS = Object.freeze({
   // there is none to name. t-2274 (NIT-1): the item can't tell "not one of" from "being removed", so a manager adds *a* repo (never
   // "adds it": one being removed is still the Formation's), and the Factory is offered only when the readiness says Work on the
   // repo only is off (a repo-only Formation refuses a send with no repo: formation_repo_only)
+  // t-2300 (t-2281's note): "or leave --repo out" with live repos too only when Work on the repo only is off: on a repo-only Formation
+  // with several live repos, leaving it out is 409 pick_repo (control.js:39)
   bad_repo: (i, c) => (Array.isArray(i.repos) && i.repos.length
-    ? `${c.repo ?? 'that repo'} isn't one of the Formation "${c.name}"'s repos (or it is being removed): name one of ${listWords(i.repos)} with --repo, or leave --repo out.`
+    ? `${c.repo ?? 'that repo'} isn't one of the Formation "${c.name}"'s repos (or it is being removed): name one of ${listWords(i.repos)} with --repo${c.r.settings?.repoOnly === false ? ', or leave --repo out' : ''}.`
     : `${c.repo ?? 'that repo'} isn't one of the Formation "${c.name}"'s repos (or it is being removed), and it has no other repo: a manager adds a repo to the Formation (its Repos tab)${c.r.settings?.repoOnly === false ? ', or leave --repo out to work in the Factory' : ''}.`),
   formation_repo_only: (i, c) => (Array.isArray(i.repos) && i.repos.length ? `"${c.name}" works on its repos only, never in the Factory: name one of ${listWords(i.repos)} with --repo.` : `"${c.name}" works on its repos only and has no repo yet: its managers add one, then send again.`),
   pick_repo: (i, c) => `"${c.name}" works on its repos only and has several: name the one this run works in with --repo (${listWords(i.repos ?? [])}).`,

@@ -2,7 +2,9 @@
 // done --did "…" [--did …] [--state …] [--json] | current [--json]   (CONTRACT §70.3, Uplink 0.21.13)
 // A tracked ground session's work as ground tasks: one per request (70.1). The session is CLAUDE_CODE_SESSION_ID (set by Claude Code);
 // its open task is kept in ground-task.json (src/ground-task.js), which the plugin's hooks read without a network call.
-// - start: startGroundTask { title, claudeSessionId, account?, spaceId? } (70.2). 409 task_open: the session already has one (kept
+// - start: startGroundTask { title, claudeSessionId, account?, spaceId? } (70.2). t-2463: a 404 session_not_tracked first registers the
+//   session as the start hook does (its kept start unless an identity was cached since, else a resume; session.js registerSession) and tries once more: only when
+//   that fails too does the path below run. 409 task_open: the session already has one (kept
 //   here when it wasn't): `orbit task done` comes first, exit 3. A 400 is the person's input (exit 1). Anything else Mission
 //   Control does (unreachable, a 5xx, 404 session_not_tracked, …) is Orbit's fault, and Orbit's fault never stops a person's work
 //   (70.3, t-1655 MUST-1): the failure is kept (ground-start-failed.json), the gate lets the work go on for a while (one "hook
@@ -16,8 +18,9 @@
 import { readSeat, isGroundSeat } from '../store.js';
 import { seatClient } from '../mc.js';
 import { McError, OrbitError } from '../errors.js';
-import { claudeSessionId } from '../session.js';
-import { openTask, editGroundTasks, patchTurn, accountPart, refreshContract, contractAtLeast, keepContract, GroundStateError, noteStartFailed, clearStartFailed } from '../ground-task.js';
+import { claudeSessionId, isPlainMarked } from '../session.js';
+import { registerSession } from './session.js';
+import { openTask, editGroundTasks, patchTurn, accountPart, refreshContract, contractAtLeast, keepContract, GroundStateError, noteStartFailed, clearStartFailed, isUntracked } from '../ground-task.js';
 import { transcriptOf, prepareSpend, spendDone, blockSummary } from '../ground-spend.js';
 
 const USAGE = [
@@ -63,6 +66,20 @@ function sessionId() {
 const detailsOf = (e) => (e instanceof McError ? e.body?.error?.details ?? {} : {});
 const tooOld = (e) => e instanceof McError && e.status === 404 && !['session_not_tracked', 'not_found'].includes(e.code);
 
+/** Is `e` startGroundTask's 404 session_not_tracked? */
+const notTracked = (e) => e instanceof McError && e.status === 404 && e.code === 'session_not_tracked';
+/**
+ * t-2463 step 2 (R21): on 404 session_not_tracked, register the session as the start hook does (registerSession: the start it kept
+ * unanswered, else the hook's body as a resume), then try startGroundTask once more. A session whose tracking is off here (orbit
+ * session untrack) or that runs as a plain terminal (V179) isn't registered. → the retry's answer; throws the first error when there
+ * is no heal, or when the registration fails, and the retry's error when the retry fails (today's path takes it from there).
+ */
+async function healThenRetry(e, mc, sid, body) {
+  if (!notTracked(e) || isUntracked(sid) || isPlainMarked()) throw e;
+  try { await registerSession(mc, sid); } catch { throw e; }
+  return mc.call('startGroundTask', body);
+}
+
 async function start(args) {
   const title = typeof args.title === 'string' ? args.title.normalize('NFC').trim() : '';
   if (!title) throw usage('--title needs the request in a few words');
@@ -74,7 +91,7 @@ async function start(args) {
   const body = { title, claudeSessionId: sid, ...accountPart(), ...(args.space !== undefined && { spaceId: args.space }) };
   let r;
   try {
-    r = await mc.call('startGroundTask', body);
+    r = await mc.call('startGroundTask', body).catch((e) => healThenRetry(e, mc, sid, body));
   } catch (e) {
     if (e instanceof McError && e.status === 409 && e.code === 'task_open') {
       const open = detailsOf(e).taskId;

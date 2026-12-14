@@ -5,7 +5,8 @@
 // command works as before. A name is a label, never an instruction (R31): shown as given.
 // `start --hook` (§52.7, GS1 Task 5) is the plugin's start hook's: see startHook below.
 import { startStep } from '../statusline-step.js';
-import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync, renameSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readSeat, orbitHome, ensureHome, isGroundSeat } from '../store.js';
@@ -45,6 +46,7 @@ export async function run(argv) {
   const [op, ...rest] = args._;
   if (!op) throw usage('missing what to do');
   if (op === 'start') {
+    if (argv.includes('--retry')) return retryStart(); // t-2463: the hook's detached child, never a person's
     if (!argv.includes('--hook')) throw usage('orbit session start runs only as the plugin\'s start hook: orbit session start --hook');
     return startHook();
   }
@@ -233,33 +235,164 @@ export function startLines({ answer, tasks, seat, now = Date.now() }) {
   return lines;
 }
 
+/**
+ * The hook's groundSession start (§52.7): Claude Code's hook input (source, cwd, model), the tab's previous Claude session id (a
+ * /clear's or a fork's), ORBIT_SESSION, the folder's origin and the client. t-2463: `orbit task start`'s heal builds the same, with
+ * source `resume` (registerSession).
+ */
+export function startBody({ input = {}, prev = null, env = process.env, cwd = process.cwd() } = {}) {
+  const source = START_SOURCES.includes(input.source) ? input.source : 'startup';
+  const wantName = (env.ORBIT_SESSION ?? '').trim();
+  const model = typeof input.model === 'string' ? input.model : typeof input.model?.id === 'string' ? input.model.id : undefined;
+  const remote = remoteOf(typeof input.cwd === 'string' && input.cwd ? input.cwd : cwd);
+  const client = `claude-code${env.CLAUDE_CODE_ENTRYPOINT ? `/${env.CLAUDE_CODE_ENTRYPOINT}` : ''}`.slice(0, 100);
+  return {
+    op: 'start',
+    source,
+    ...(source === 'clear' && prev && { previousClaudeSessionId: prev }),
+    ...(source === 'fork' && prev && { forkedFrom: prev }),
+    ...(wantName && { wantName: wantName.slice(0, 200) }),
+    ...(remote && { remote }),
+    client,
+    ...(model && { model: model.slice(0, 100) }),
+  };
+}
+
+// t-2463 (R21): a start that isn't answered. Cold starts of Mission Control take 2.8–3.5 s, past the hook's 1.5 s, and a session
+// whose start was never heard runs untracked (startGroundTask: 404 session_not_tracked).
+// - The hook keeps the start it sent (sessions/starts/<csid>.json: { body, at }, 0600, atomic; a day at most) when it got no answer
+//   in HOOK_MS, or Mission Control was unreachable or answered a 5xx, and, after the block is out, starts a detached
+//   `orbit session start --retry` (no stdio, its own process group, unref'd): it never holds the session up or prints into it.
+// - The retry sends the same body at RETRY_AT_MS after it starts (four tries over about 30 s, each RETRY_TRY_MS at most) and stops at
+//   the first answer, at a 4xx (that is an answer too), when the kept start is gone (`orbit task start` healed the session, or
+//   another retry did), or when this session's identity cache was written after the start was kept (a later call was answered:
+//   Mission Control knows the session, and a second start could only undo a `use` made since). After the last try the kept start
+//   stays, for the heal.
+// - `orbit task start`, on 404 session_not_tracked, registers the session (registerSession): the kept start when there is one
+//   and no identity was cached since it (t-2821: a later `use` or `new` makes it stale), else the same body with source `resume` (it keeps whatever identity the record has, and makes a tracked record of an id Mission
+//   Control doesn't know), then tries startGroundTask once more. A session tracking was turned off for (orbit session untrack, or a
+//   /clear of one) stays off: start never turns `tracked` back on (groundSession's start: `if (r.cs.tracked !== false)`).
+export const RETRY_AT_MS = Object.freeze([2_000, 7_000, 15_000, 25_000]);
+export const RETRY_TRY_MS = 6_000;
+const START_KEEP_MS = 24 * 3600_000;
+const startsDir = () => join(sessionsDir(), 'starts');
+const startPath = (csid) => join(startsDir(), `${csid}.json`);
+/** No answer (unreachable, a timeout) or a 5xx: worth another try. Any other answer is Mission Control's word. */
+export const retryable = (e) => e instanceof McError && (e.status === 0 || e.status >= 500);
+
+/** Keep Claude session `csid`'s unanswered start (atomic, 0600; the folder 0700), and drop kept starts over a day old. Never throws. */
+export function keepStart(csid, body, now = Date.now()) {
+  if (!csid || !CLAUDE_SESSION_RE.test(csid)) return false;
+  try {
+    ensureHome();
+    mkdirSync(startsDir(), { recursive: true, mode: 0o700 });
+    const p = startPath(csid);
+    const tmp = `${p}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ body, at: new Date(now).toISOString() }) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, p);
+  } catch { return false; }
+  try {
+    for (const n of readdirSync(startsDir())) {
+      const f = join(startsDir(), n);
+      try { if (now - statSync(f).mtimeMs > START_KEEP_MS) unlinkSync(f); } catch { /* gone */ }
+    }
+  } catch { /* none */ }
+  return true;
+}
+/** The kept start of `csid`: { body, at }, or null (none, or a file that isn't one). */
+export function keptStart(csid) {
+  if (!csid || !CLAUDE_SESSION_RE.test(csid)) return null;
+  try {
+    const v = JSON.parse(readFileSync(startPath(csid), 'utf8'));
+    if (!v || typeof v !== 'object' || v.body?.op !== 'start' || !START_SOURCES.includes(v.body.source) || !Number.isFinite(Date.parse(v.at))) return null;
+    return { body: v.body, at: v.at };
+  } catch { return null; }
+}
+/** Drop the kept start of `csid` (answered). Never throws. */
+export function dropStart(csid) {
+  if (!csid || !CLAUDE_SESSION_RE.test(csid)) return;
+  try { unlinkSync(startPath(csid)); } catch { /* none */ }
+}
+/** Was `csid`'s identity cache written after `at` (a later call was answered for the session)? */
+function cachedSince(csid, at) {
+  try { return statSync(join(sessionsDir(), `${csid}.json`)).mtimeMs > Date.parse(at); } catch { return false; }
+}
+
+/** The hook's detached retry (see above). Test seam: ORBIT_START_RETRY_AT (ms, comma-separated), only with ORBIT_TEST_MODE set. */
+function retryLater(csid, body) {
+  if (!keepStart(csid, body)) return;
+  try {
+    const child = spawn(process.execPath, [process.argv[1], 'session', 'start', '--retry'], {
+      detached: true, stdio: 'ignore', windowsHide: true, cwd: orbitHome(), env: { ...process.env, CLAUDE_CODE_SESSION_ID: csid },
+    });
+    child.on('error', () => {}); // never the session's problem: the kept start waits for the heal
+    child.unref();
+  } catch { /* the kept start waits for the heal */ }
+}
+function retryTimes(env = process.env) {
+  if (!env.ORBIT_TEST_MODE || !env.ORBIT_START_RETRY_AT) return RETRY_AT_MS;
+  const v = env.ORBIT_START_RETRY_AT.split(',').map(Number);
+  return v.length && v.every((n) => Number.isInteger(n) && n >= 0 && n <= 60_000) ? v : RETRY_AT_MS;
+}
+
+/** `orbit session start --retry`: the detached child's tries (see above). Prints nothing; always 0. */
+export async function retryStart({ at = retryTimes(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const csid = claudeSessionId();
+  let seat = null;
+  try { seat = readSeat(); } catch { seat = null; }
+  if (!csid || !seat?.seatKey) return 0;
+  const t0 = Date.now();
+  for (const offset of at) {
+    const wait = t0 + offset - Date.now();
+    if (wait > 0) await sleep(wait);
+    const kept = keptStart(csid);
+    if (!kept) return 0; // healed, or answered for another try
+    if (cachedSince(csid, kept.at) || isPlainMarked()) { dropStart(csid); return 0; }
+    try {
+      await seatClient(seat, { timeoutMs: RETRY_TRY_MS }).call('groundSession', kept.body);
+      dropStart(csid);
+      return 0;
+    } catch (e) {
+      if (!retryable(e)) { dropStart(csid); return 0; } // an answer: nothing a retry changes
+    }
+  }
+  return 0; // still unanswered: the kept start stays for orbit task start's heal
+}
+
+/**
+ * t-2463 step 2: register Claude session `csid` as the start hook does (`mc` sends `session` from CLAUDE_CODE_SESSION_ID): its kept
+ * start while no identity was cached since it (t-2821), else the hook's body with source `resume`. → the answer (the kept start dropped); throws Mission Control's error.
+ */
+export async function registerSession(mc, csid) {
+  // t-2821 (t-2769 SHOULD-1): the retry's guard here too. A kept start older than this session's identity cache is stale (a `use`
+  // or `new` was answered since): a startup or fork start would move that chosen identity back to the default and end its bindings
+  // (groundSession's start), so the heal sends the resume body, which keeps whatever identity the record has.
+  const kept = keptStart(csid);
+  const body = (kept && !cachedSince(csid, kept.at) ? kept.body : null) ?? startBody({ input: { source: 'resume' } });
+  const answer = await mc.call('groundSession', body);
+  dropStart(csid);
+  return answer;
+}
+
 export async function startHook() {
   try {
     const input = readHookInput();
     const csid = typeof input.session_id === 'string' && CLAUDE_SESSION_RE.test(input.session_id) ? input.session_id : claudeSessionId();
     if (csid) process.env.CLAUDE_CODE_SESSION_ID = csid; // every call below names this Claude session (mcCall reads it)
     const seat = readSeat();
-    const source = START_SOURCES.includes(input.source) ? input.source : 'startup';
     const prev = seat ? swapTab(process.env.ORBIT_CLAUDE_PID, process.env.ORBIT_CLAUDE_START, csid) : null;
-    const wantName = (process.env.ORBIT_SESSION ?? '').trim();
-    const model = typeof input.model === 'string' ? input.model : typeof input.model?.id === 'string' ? input.model.id : undefined;
-    const remote = remoteOf(typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd());
-    const client = `claude-code${process.env.CLAUDE_CODE_ENTRYPOINT ? `/${process.env.CLAUDE_CODE_ENTRYPOINT}` : ''}`.slice(0, 100);
-    const body = {
-      op: 'start',
-      source,
-      ...(source === 'clear' && prev && { previousClaudeSessionId: prev }),
-      ...(source === 'fork' && prev && { forkedFrom: prev }),
-      ...(wantName && { wantName: wantName.slice(0, 200) }),
-      ...(remote && { remote }),
-      client,
-      ...(model && { model: model.slice(0, 100) }),
-    };
+    const body = startBody({ input, prev });
     const mc = seat ? seatClient(seat, { timeoutMs: HOOK_MS }) : null;
     const plain = isPlainMarked(); // V179: no start call for a Claude session that runs as a plain terminal
     let otherSeat = plain;
+    let unanswered = false; // t-2463: no answer in HOOK_MS (or a 5xx): kept, and retried in the background once the block is out
     const [answer, status, tasks] = await Promise.all([
-      mc && !plain ? mc.call('groundSession', body).catch((e) => { if (e?.code === 'session_other_seat') otherSeat = true; return null; }) : null, // unreachable, or older than 0.15.0: no session line
+      mc && !plain ? mc.call('groundSession', body).catch((e) => {
+        if (e?.code === 'session_other_seat') otherSeat = true;
+        else if (csid && retryable(e)) unanswered = true;
+        return null;
+      }) : null, // unreachable, or older than 0.15.0: no session line
       collectStatus({ hook: true, timeoutMs: HOOK_MS, session: false }),
       mc ? mc.call('listTasks', { createdBy: 'me', states: OPEN }, { session: false }).catch(() => null) : null,
       mc && isGroundSeat(seat) && !keptContract() ? refreshContract(mc) : null, // §70.3: the contract the hooks act on, kept an hour
@@ -267,6 +400,7 @@ export async function startHook() {
     const sessionLines = !seat ? [] : otherSeat ? [OTHER_SEAT_LINE] : startLines({ answer, tasks: Array.isArray(tasks) ? tasks : tasks?.tasks, seat });
     if (seat && status?.blocked) status.stuck = stuckFor(status.blocked, seat); // §53.4: counted again, now the start call has cached this session's identity
     process.stdout.write(formatBlock(status, { hook: true, sessionLines }) + '\n');
+    if (unanswered) retryLater(csid, body); // t-2463: after the block, never before it
     const line = startStep(); // §57.4 (t-0777): a device already set up gets the status line once, after the block
     if (line) process.stdout.write(`${line}\n`);
   } catch (e) {

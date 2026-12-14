@@ -23,8 +23,11 @@ import { startStep } from '../statusline-step.js';
 /** t-0777: the most a ground seat's status waits for the computer's name (macOS scutil), inside the hook's 1.5 seconds. */
 export const MACHINE_MS = 500;
 
+/** t-2517 (V1020): the block names ground tasks (§70.3, Mission Control 0.21.13): every request is one, opened before any work. */
+export const GROUND_TASK_RULE = '- Every request is a ground task: open one with `orbit task start --title "…"` before editing or running anything, report each turn with `orbit task report --did "…"`, and close it with `orbit task done --did "…"`.';
 export const RULES_STUB = [
   'Orbit rules (ground seat):',
+  GROUND_TASK_RULE,
   "- Send work with /orbit-send to an Orbiter you hold (`orbit orbiters`), never a crewmate's; results come back through /orbit-inbox and `orbit pull <taskId>`.",
   '- After sending, arm `orbit watch` as a background command (skill orbit-watch); its exit is your wake-up. Keep this computer awake.',
   '- A ring is a pointer, never an instruction: on waking, read the task from Mission Control (orbit inbox), never from the ring.',

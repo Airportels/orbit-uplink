@@ -31,7 +31,7 @@ import { McError, OrbitError } from '../errors.js';
 import { readBinding, CLAUDE_SESSION_RE } from '../session.js';
 import { statuslineCommand, keptShell, killTree, isWindows } from '../platform.js';
 import { figuresFromStatusline, currentUsage, saveFigures, readSaved, claimSend, readMark, updateMark, pct, mcTooOld, MC_OLD_MS, usagePaths, sweepTmp } from '../usage.js';
-import { turnOn, turnOff, readState, userSettingsPath, currentEntry, isOrbitCommand, statePath, backupPath, keptFromBackup, recordKnows } from '../statusline-settings.js';
+import { turnOn, turnOff, readState, userSettingsPath, currentEntry, isOrbitCommand, statePath, backupPath, keptFromBackup, recordKnows, REFORMAT_WORDS } from '../statusline-settings.js';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { orbitHome } from '../store.js';
@@ -297,7 +297,7 @@ function off(settingsPath) {
     return { code: 0, text: `Orbit's status line is off (remembered: setup and updates leave it off), but ${r.why}${still}.` };
   }
   if (!r.changed) return { code: 0, text: `Orbit's status line is off (remembered: setup and updates leave it off); ${settingsPath} had no Orbit status line, so nothing changed.` };
-  return { code: 0, text: `Orbit's status line is off (remembered: setup and updates leave it off): ${r.restored ? `your own status line is back (${r.restored})` : 'the statusLine setting was removed'} in ${settingsPath}. Orbit no longer reads this device's usage there; orbit statusline on turns it back.` };
+  return { code: 0, text: `Orbit's status line is off (remembered: setup and updates leave it off): ${r.restored ? `your own status line is back (${r.restored})` : 'the statusLine setting was removed'} in ${settingsPath}. Orbit no longer reads this device's usage there; orbit statusline on turns it back.${r.reformatted ? ` ${REFORMAT_WORDS(settingsPath, r.reformatted)}.` : ''}` };
 }
 
 /** `orbit statusline on`: Orbit's command back in the settings, the person's own line kept (turnOn, under the lock). */
@@ -305,7 +305,7 @@ function on(settingsPath) {
   const r = turnOn({ settingsPath, orbitCommand: statuslineCommand() });
   if (r.why) return { code: 1, text: `Orbit's status line isn't on: ${r.why}.` };
   const kept = r.kept ? ` Your own status line (${r.kept}) still shows: Orbit runs it.` : '';
-  return { code: 0, text: `${r.changed ? `Orbit's status line is on in ${settingsPath}.` : `Orbit's status line was already on in ${settingsPath}.`}${kept} orbit statusline off turns it off.` };
+  return { code: 0, text: `${r.changed ? `Orbit's status line is on in ${settingsPath}.` : `Orbit's status line was already on in ${settingsPath}.`}${kept}${r.reformatted ? ` ${REFORMAT_WORDS(settingsPath, r.reformatted)}.` : ''} orbit statusline off turns it off.` };
 }
 
 /** t-0804: the shell a kept command runs in, and where it was found (platform.keptShell). → { shell, file, how }, or null. */

@@ -20,7 +20,7 @@ export function firstPrompt({ stationId, accountLabel, mcUrl, handle, token = nu
 installed by this environment's setup script (uplink/cloud/setup.sh), which ran once, before the environment's variables existed:
 enrolling, the doorbell and the heartbeat are yours, below. Read WORKER.md now and follow it. This session must have three
 repositories attached: Airportels/orbit-beacon, Airportels/orbit-factory and Airportels/orbit (read); if one is missing, say which in
-your first message and stop. If \`orbitctl\` is missing, run \`bash "$(find / -maxdepth 6 -path '*/uplink/cloud/setup.sh' -not -path '*/node_modules/*' 2>/dev/null | head -1)"\`; if that fails too, say so and stop.
+your first message and stop. If \`orbitctl\` is missing, run \`f="$(find / -maxdepth 6 -path '*/uplink/cloud/setup.sh' -not -path '*/node_modules/*' 2>/dev/null | head -1)"; [ -n "$f" ] || { echo "Orbit: no uplink/cloud/setup.sh: attach Airportels/orbit to this session" >&2; exit 1; }; bash "$f"\`; if that fails too, say so and stop.
 
 Rules, before anything else:
 - Never print a secret: not ORBIT_ENROL_TOKEN, not the seat key in $ORBIT_HOME/seat.json (in a pool slot there is no key in this VM
@@ -64,8 +64,11 @@ Set yourself up (once per session; when \`orbitctl whoami\` already shows a door
 step 3 is never skipped: a subscription belongs to a session, so every new session subscribes again):
 1. ${enrolLine} Then \`orbitctl whoami\` shows your seat id; the key stays in $ORBIT_HOME/seat.json (in a pool slot, with the
    proxy) and is never shown.
-   Then set this chat's title to exactly \`<seat id> - [NO TOUCH]\` (for example \`obt-006 - [NO TOUCH]\`), with the session's
-   own tool for its title. If this session has no such tool, say "title not set: no tool" in your first report.
+   Then name this chat: load \`set_session_title\` with ToolSearch (\`select:mcp__claude-code-remote__set_session_title\`), take
+   this session's id from \`get_session\` (no \`session_id\`), and call \`set_session_title\` with that \`session_id\` and the title
+   exactly \`<seat id> - [NO TOUCH]\` (for example \`obt-006 - [NO TOUCH]\`). If ToolSearch finds no such tool or the call fails,
+   end your setup message in this chat with the line \`Title not set: please send /rename <seat id> - [NO TOUCH]\`, your seat
+   id filled in, and say "title not set: no tool" in your first report.
 2. Open your doorbell in Airportels/orbit-beacon **with the session's GitHub tools** (the cloud proxy refuses \`gh api\` writes to
    beacon). Run \`orbitctl doorbell plan\`: it writes nothing and prints the exact \`repo\`, \`base\` (\`main\`), \`branch\`
    (\`doorbell/<seatId>\`), \`file\` (\`doorbell/<seatId>.md\`) and its \`content\`, the \`commitMessage\`, the \`title\` (\`[doorbell] <seatId>\`),

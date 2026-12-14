@@ -20,7 +20,7 @@
 import { readSeat, isGroundSeat } from './store.js';
 import * as platform from './platform.js';
 import { sweepTmp } from './usage.js';
-import { readState, writeState, hasRecord, turnOn, recordSkip, withLock, setLineLocked, userSettingsPath, currentEntry, isOrbitCommand, unknownKeptLine } from './statusline-settings.js';
+import { readState, writeState, hasRecord, turnOn, recordSkip, withLock, setLineLocked, userSettingsPath, currentEntry, isOrbitCommand, unknownKeptLine, REFORMAT_WORDS } from './statusline-settings.js';
 
 /** The note's last words on every change. */
 export const STATUSLINE_OFF_HINT = 'to turn it off: orbit statusline off';
@@ -54,8 +54,9 @@ export function setupStep({ noStatusline = false, orbitCommand, settingsPath = u
   }
   const own = r.kept ? `; your own status line (${r.kept}) is kept and still shows` : '';
   const unknown = r.sayUnknown ? `. ${unknownKeptLine(settingsPath)}` : '';
+  const reformatted = r.reformatted ? `; ${REFORMAT_WORDS(settingsPath, r.reformatted)}` : ''; // t-2821
   if (!r.changed) return { result: 'already', note: `Orbit is Claude Code's status line in ${settingsPath}${own}; ${STATUSLINE_OFF_HINT}${unknown}` };
-  return { result: 'done', note: `Orbit is now Claude Code's status line in ${settingsPath}: it reads this device's Claude usage (5 hours, the week) for Orbit${own}; ${STATUSLINE_OFF_HINT}${unknown}` };
+  return { result: 'done', note: `Orbit is now Claude Code's status line in ${settingsPath}: it reads this device's Claude usage (5 hours, the week) for Orbit${own}${reformatted}; ${STATUSLINE_OFF_HINT}${unknown}` };
 }
 
 /**
@@ -87,6 +88,7 @@ function startLocked({ settingsPath, orbitCommand, hooks }) {
     lines.push(STATUSLINE_NOTICE);
   }
   if (r.sayUnknown) lines.push(unknownKeptLine(settingsPath));
+  if (r.reformatted) lines.push(`${REFORMAT_WORDS(settingsPath, r.reformatted)}.`); // t-2821
   return lines;
 }
 

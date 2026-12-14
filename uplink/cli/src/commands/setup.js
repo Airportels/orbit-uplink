@@ -27,13 +27,18 @@
 // `orbit statusline off` is remembered, and the step then leaves it off (`skipped`). A file it can't use is left untouched: the step
 // is `skipped` with why, and setup goes on. It never fails. Its note says what changed and how to turn it off; after a change the
 // plugin's start hook says it once in the next session (statusline.json's notice).
+// t-2463 (R21, Uplink 0.21.16): an `autoupdate` step after statusline (on a full setup and on --cli-only): Claude Code's auto-update
+// for the Orbit marketplace, on in this Claude config folder's user settings (extraKnownMarketplaces.<marketplace>.autoUpdate, the
+// documented setting: the block before the step below), kept off when the person turned it off; then the other Claude Code profile folders beside it
+// whose Orbit plugin is missing or older, listed with the one command for each (nothing is installed into them). It never fails.
 // Tests only (left out of the help): --emulator-user <local-part | address> signs in with the Auth emulator, and ORBIT_SETUP_NPM_CMD
 // replaces the npm pack and npm install pair (update.js installCli): no test ever runs the real global install.
-import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, copyFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { ensureHome, orbitHome, paths, readConfig, readPerson, readPersonRaw, readSeat, restorePersonRaw, writePerson, isGroundSeat } from '../store.js';
 import { setupStep, STATUSLINE_OFF_HINT } from '../statusline-step.js';
+import { editSettings, BUSY_WHY, REFORMAT_WORDS } from '../statusline-settings.js';
 export { STATUSLINE_OFF_HINT };
 import { getIdToken, UNREACHABLE_WORDS } from '../auth.js';
 import { personClient, mcCall } from '../mc.js';
@@ -45,9 +50,9 @@ import { enrolWithToken } from './seat.js';
 import { collectStatus, formatBlock } from './status.js';
 import * as platform from '../platform.js';
 
-export const STEPS = Object.freeze(['check', 'cli', 'config', 'signin', 'seat', 'statusline', 'status']);
-/** §42 U10: --cli-only's steps; §57.4: statusline after verify. */
-export const CLI_ONLY_STEPS = Object.freeze(['check', 'cli', 'verify', 'statusline']);
+export const STEPS = Object.freeze(['check', 'cli', 'config', 'signin', 'seat', 'statusline', 'autoupdate', 'status']);
+/** §42 U10: --cli-only's steps; §57.4: statusline after verify; t-2463: autoupdate last. */
+export const CLI_ONLY_STEPS = Object.freeze(['check', 'cli', 'verify', 'statusline', 'autoupdate']);
 const USAGE = 'orbit setup [--station <s>] [--account <label>] [--config <file>] [--no-statusline] [--json] | orbit setup --cli-only [--no-statusline] [--json]';
 const OPTIONS = ['station', 'account', 'config', 'json', 'emulator-user', 'cli-only', 'statusline'];
 /** §35.2 step 2: the install's own budget (§42 U20: it lives in update.js now). */
@@ -536,6 +541,227 @@ export function cliOnlyFix(fix) {
   return s.endsWith('.') ? `${s} Then run /orbit:orbit-update again.` : `${s}, then run /orbit:orbit-update again`;
 }
 
+// t-2463 (R21; Uplink 0.21.16): setup's `autoupdate` step (a full `orbit setup`, and `orbit setup --cli-only`, which
+// /orbit:orbit-update runs) turns on Claude Code's auto-update for the Orbit marketplace in the Claude config folder it runs under
+// (CLAUDE_CONFIG_DIR, else ~/.claude), and lists the other Claude Code profile folders beside it that have no Orbit plugin, or an older
+// one, each with the one command that adds or updates it there. Orbit installs nothing into them.
+// The surface (Claude Code's own docs, read for this change):
+// - https://code.claude.com/docs/en/settings-reference#extraknownmarketplaces: "object mapping a marketplace name to an object with a
+//   `source` object and an optional `autoUpdate` Boolean". "Set "autoUpdate": true alongside `source` to make Claude Code refresh that
+//   marketplace and update its installed plugins in the background after startup. When omitted, ... third-party marketplaces default
+//   to `false`." A same-name entry in a higher file replaces the lower one whole: so the entry keeps its `source` and other keys.
+// - https://code.claude.com/docs/en/plugins/loading#which-marketplaces-and-plugins-auto-update: Claude Code reads the entry's
+//   `autoUpdate` first, then known_marketplaces.json's, "which the auto-update toggle under `/plugin` Marketplaces writes. When your
+//   user ... settings also declare the marketplace under `extraKnownMarketplaces`, the toggle writes `autoUpdate` there as well".
+// - `claude plugin marketplace add` writes the marketplace into the user settings' `extraKnownMarketplaces` with no `autoUpdate`
+//   (seen with Claude Code 2.1.346), and `claude plugin marketplace` has no auto-update flag: the user setting is the supported way.
+// So only the user settings file is written, through ../statusline-settings.js' editSettings (the same lock, format, backup and atomic
+// write as the status line's). known_marketplaces.json, Claude Code's own file, is only read: for the marketplace's `source` when the
+// settings don't declare it, and for a toggle's choice. An `autoUpdate: false` in either is the person's (Claude Code writes none by
+// itself), and it stays off. A marketplace this folder doesn't know is left alone: an entry would make Claude Code add it, and a
+// plugin added in the Claude app updates through claude.ai.
+
+/** The plugin's name in the marketplace (marketplace.json), and where the marketplace comes from when nothing here says. */
+export const PLUGIN = 'orbit';
+export const DEFAULT_SOURCE = 'Airportels/orbit-uplink';
+/** The most profile folders read beside the config folder, and the most listed (the rest are counted). */
+export const SCAN_MAX = 500;
+export const LIST_MAX = 30;
+
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** The Claude config folder this run is under: CLAUDE_CONFIG_DIR when set, else ~/.claude (statusline-settings' userSettingsPath). */
+export function claudeConfigDir(env = process.env, home = homedir()) {
+  const d = typeof env.CLAUDE_CONFIG_DIR === 'string' && env.CLAUDE_CONFIG_DIR.trim() ? env.CLAUDE_CONFIG_DIR : join(home, '.claude');
+  return resolve(d);
+}
+
+/** The Orbit marketplace's name: config.json's `marketplace` (update.js), else `orbit`. */
+export function marketplaceName() {
+  try { const m = readConfig().marketplace; return typeof m === 'string' && /^[\w.-]{1,100}$/.test(m) ? m : 'orbit'; } catch { return 'orbit'; }
+}
+
+function readJsonOrNull(p) {
+  try { return JSON.parse(readFileSync(p, 'utf8').replace(/^﻿/, '')); } catch { return null; }
+}
+/** `<configDir>/plugins/known_marketplaces.json`'s entry for `mp`, or null. */
+export function knownEntry(configDir, mp) {
+  const known = readJsonOrNull(join(configDir, 'plugins', 'known_marketplaces.json'));
+  return isObj(known) && isObj(known[mp]) ? known[mp] : null;
+}
+
+/** The words that say how to turn it off. */
+export const offHint = (mp) => `to turn it off: /plugin → Marketplaces → ${mp} → turn auto-update off (Orbit leaves it off)`;
+
+/**
+ * The decision for one settings object (edited in place when it says write). `known` is known_marketplaces.json's entry, or null.
+ * → { write: true, done: true } | { already: true } | { off: true } | { notAdded: true } | { why }.
+ */
+export function decide(settings, mp, known) {
+  const declared = (k) => isObj(settings[k]) && settings[k][mp] !== undefined;
+  const key = !declared('extraKnownMarketplaces') && declared('additionalMarketplaces') ? 'additionalMarketplaces' : 'extraKnownMarketplaces'; // the docs' alias
+  const all = settings[key];
+  if (all !== undefined && !isObj(all)) return { why: `its ${key} isn't an object` };
+  const entry = all?.[mp];
+  if (entry !== undefined && !isObj(entry)) return { why: `its ${key}.${mp} isn't an object` };
+  if (entry?.autoUpdate !== undefined && typeof entry.autoUpdate !== 'boolean') return { why: `its ${key}.${mp}.autoUpdate isn't true or false` };
+  const on = entry?.autoUpdate ?? (typeof known?.autoUpdate === 'boolean' ? known.autoUpdate : undefined); // the docs' order
+  if (on === false) return { off: true };
+  if (on === true) return { already: true };
+  const source = isObj(entry?.source) ? entry.source : isObj(known?.source) ? known.source : null;
+  if (!source) return { notAdded: true };
+  settings[key] = { ...(all ?? {}), [mp]: { ...(entry ?? {}), source, autoUpdate: true } };
+  return { write: true, done: true, ...(entry === undefined && { declared: `${key}.${mp}` }) }; // t-2821 (NIT-3): a new declaration, said
+}
+
+/**
+ * t-2821 (t-2769 NIT-2): Claude Code (2.1.228+) takes a higher-precedence settings file's entry for a marketplace whole, so a
+ * project's own `.claude/settings.json` or `.claude/settings.local.json` that declares `mp` without `autoUpdate: true` decides for that
+ * project. → [{ file, off }] for the folder `cwd` (`off`: its autoUpdate is false; else it has none). Reads only; never throws.
+ */
+export function projectOverrides(mp, cwd = process.cwd()) {
+  const out = [];
+  for (const name of ['settings.json', 'settings.local.json']) {
+    const file = join(cwd, '.claude', name);
+    const v = readJsonOrNull(file);
+    if (!isObj(v)) continue;
+    const key = isObj(v.extraKnownMarketplaces) && v.extraKnownMarketplaces[mp] !== undefined ? 'extraKnownMarketplaces' : isObj(v.additionalMarketplaces) && v.additionalMarketplaces[mp] !== undefined ? 'additionalMarketplaces' : null;
+    const entry = key ? v[key][mp] : undefined;
+    if (isObj(entry) && entry.autoUpdate !== true) out.push({ file, off: entry.autoUpdate === false });
+  }
+  return out;
+}
+/** The words the done and already notes end with: the exception, and the project's own files that make it here. */
+export function overrideWords(mp, found) {
+  const general = `a project's own .claude/settings.json or settings.local.json (or a managed setting) that declares the ${mp} marketplace itself decides for that project`;
+  const here = found.map((o) => `here, ${o.file} declares it ${o.off ? 'with auto-update off' : 'without autoUpdate'}, so Claude Code doesn't update the Orbit plugin by itself in this project`);
+  return [general, ...here].join('; ');
+}
+
+/** The step's work in `configDir`. → { result: 'done' | 'already' | 'skipped', note }; never throws. */
+export function turnOnAutoUpdate({ configDir = claudeConfigDir(), mp = marketplaceName(), waitMs, cwd = process.cwd() } = {}) {
+  const settingsPath = join(configDir, 'settings.json');
+  const cant = (why) => ({ result: 'skipped', note: `${why}, so Claude Code's auto-update for the Orbit plugin wasn't turned on` });
+  let r;
+  try {
+    const known = knownEntry(configDir, mp);
+    r = editSettings(settingsPath, (s) => {
+      const d = decide(s, mp, known);
+      return d.why ? { why: `${settingsPath}: ${d.why}: it was left as it is` } : d;
+    }, { waitMs });
+  } catch (e) {
+    return cant(`${settingsPath} couldn't be changed (${e.code ?? e.message})`);
+  }
+  if (r.busy) return cant(r.why ?? BUSY_WHY);
+  if (r.why) return cant(r.why);
+  if (r.off) return { result: 'skipped', note: `auto-update for the ${mp} marketplace is off (turned off in Claude Code), so Orbit left it off; /plugin → Marketplaces → ${mp} turns it back on` };
+  if (r.notAdded) return { result: 'skipped', note: `the ${mp} marketplace isn't added in ${configDir}, so there is nothing to turn on (a plugin added in the Claude app updates through claude.ai)` };
+  let over = [];
+  try { over = projectOverrides(mp, cwd); } catch { over = []; }
+  const tail = `${offHint(mp)}; ${overrideWords(mp, over)}`;
+  if (r.already) return { result: 'already', note: `Claude Code keeps the Orbit plugin up to date (auto-update on for the ${mp} marketplace in ${settingsPath}); ${tail}` };
+  const declared = r.declared ? `; the ${mp} marketplace is now declared in ${settingsPath} (${r.declared}); to remove that, delete ${r.declared} from it (auto-update then follows /plugin's toggle)` : ''; // t-2821 (NIT-3)
+  const reformatted = r.reformatted ? `; ${REFORMAT_WORDS(settingsPath, r.reformatted)}` : ''; // t-2821 (SHOULD-2)
+  return { result: 'done', note: `Claude Code now keeps the Orbit plugin up to date: auto-update is on for the ${mp} marketplace in ${settingsPath}${declared}${reformatted}; ${tail}` };
+}
+
+// ── the other profiles ──
+
+const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+
+/** Is `dir` a Claude config folder? (CLAUDE_CONFIG_DIR's keeps .claude.json in it; any has a plugins record once a plugin is added.) */
+export function isProfile(dir, { home = homedir() } = {}) {
+  if (isFile(join(dir, '.claude.json')) || isFile(join(dir, 'plugins', 'installed_plugins.json')) || isFile(join(dir, 'plugins', 'known_marketplaces.json'))) return true;
+  return resolve(dir) === resolve(home, '.claude') && (isFile(join(dir, 'settings.json')) || isDir(join(dir, 'plugins'))); // the default keeps .claude.json in home
+}
+
+/** The Orbit plugin in profile `dir`: { version, mp } of its newest install from a marketplace, or null. */
+export function orbitIn(dir) {
+  const j = readJsonOrNull(join(dir, 'plugins', 'installed_plugins.json'));
+  const plugins = isObj(j?.plugins) ? j.plugins : {};
+  let best = null;
+  for (const [id, installs] of Object.entries(plugins)) {
+    const m = /^([^@]+)@(.+)$/.exec(id);
+    if (!m || m[1] !== PLUGIN || !Array.isArray(installs)) continue;
+    for (const i of installs) {
+      if (isObj(i) && typeof i.version === 'string' && /^\d+\.\d+\.\d+/.test(i.version) && (!best || compareVersions(i.version, best.version) > 0)) best = { version: i.version, mp: m[2] };
+    }
+  }
+  return best;
+}
+
+/** `claude plugin marketplace add`'s argument for a known source object, else null. */
+export function sourceArg(source) {
+  if (!isObj(source)) return null;
+  if (source.source === 'github' && typeof source.repo === 'string') return source.repo;
+  if ((source.source === 'git' || source.source === 'url') && typeof source.url === 'string') return source.url;
+  if ((source.source === 'directory' || source.source === 'file') && typeof source.path === 'string') return source.path;
+  return null;
+}
+
+const posixQ = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
+const psQ = (s) => `'${String(s).replace(/'/g, "''")}'`;
+/** One command line that runs `claudeArgs` (each a `claude` argv) in profile `dir`, for the person's shell. */
+export function profileCommand(dir, claudeArgs, { win = platform.isWindows() } = {}) {
+  if (win) {
+    // t-2821 (t-2769 NIT-1): the window's own CLAUDE_CONFIG_DIR comes back afterwards (none stays none: $null removes it), and a
+    // failed step stops the rest (Windows PowerShell 5.1 has no &&: each next step runs only when $LASTEXITCODE is 0)
+    const steps = claudeArgs.map((a) => `claude ${a.map(psQ).join(' ')}`).reduceRight((rest, step) => (rest ? `${step}; if ($LASTEXITCODE -eq 0) { ${rest} }` : step), '');
+    return `$orbitWas = $env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR = ${psQ(dir)}; try { ${steps} } finally { $env:CLAUDE_CONFIG_DIR = $orbitWas }`;
+  }
+  return claudeArgs.map((a) => `CLAUDE_CONFIG_DIR=${posixQ(dir)} claude ${a.map(posixQ).join(' ')}`).join(' && ');
+}
+
+/**
+ * The profile folders beside `configDir` (its siblings, and ~/.claude when it isn't that), other than itself, whose Orbit plugin is
+ * missing or older than `version`. → { profiles: [{ dir, version: string | null, command }], more } (`more`: those past LIST_MAX).
+ * Reads only; never throws.
+ */
+export function otherProfiles({ configDir = claudeConfigDir(), home = homedir(), version = UPLINK_VERSION, mp = marketplaceName(), win = platform.isWindows() } = {}) {
+  const self = real(configDir);
+  const parent = dirname(resolve(configDir));
+  let names = [];
+  try { names = readdirSync(parent).slice(0, SCAN_MAX); } catch { names = []; }
+  const dirs = [...new Set([...names.map((n) => join(parent, n)), join(home, '.claude')])];
+  const src = sourceArg(knownEntry(configDir, mp)?.source) ?? DEFAULT_SOURCE;
+  const found = [];
+  const seen = new Set([self]);
+  for (const dir of dirs) {
+    if (!isDir(dir)) continue;
+    const r = real(dir);
+    if (seen.has(r) || !isProfile(dir, { home })) continue;
+    seen.add(r);
+    const have = orbitIn(dir);
+    if (have && compareVersions(have.version, version) >= 0) continue;
+    const args = have
+      ? [['plugin', 'marketplace', 'update', have.mp], ['plugin', 'update', `${PLUGIN}@${have.mp}`]]
+      : [...(knownEntry(dir, mp) ? [] : [['plugin', 'marketplace', 'add', src]]), ['plugin', 'install', `${PLUGIN}@${mp}`]];
+    found.push({ dir, version: have?.version ?? null, command: profileCommand(dir, args, { win }) });
+  }
+  found.sort((a, b) => (a.dir < b.dir ? -1 : a.dir > b.dir ? 1 : 0));
+  return { profiles: found.slice(0, LIST_MAX), more: Math.max(0, found.length - LIST_MAX) };
+}
+
+/** The lines setup prints after the step's line for `otherProfiles`' answer ([] when there is none). */
+export function profileLines({ profiles, more }, { configDir = claudeConfigDir() } = {}) {
+  if (!profiles.length) return [];
+  return [
+    `Other Claude Code profiles beside ${configDir} have no Orbit plugin, or an older one. Orbit installs nothing there; to add or update it in one, run its line (then /orbit:orbit-update in a session of that profile turns on its auto-update):`,
+    ...profiles.map((p) => `  ${p.dir} (${p.version ? `Orbit ${p.version}` : 'no Orbit plugin'}): ${p.command}`),
+    ...(more ? [`  … and ${more} more`] : []),
+  ];
+}
+
+/** setup's `autoupdate` step: the setting, then the list. → { result, note, lines, profiles }; never throws. */
+export function autoUpdateStep({ configDir = claudeConfigDir(), home = homedir(), mp = marketplaceName(), win } = {}) {
+  const r = turnOnAutoUpdate({ configDir, mp });
+  let list = { profiles: [], more: 0 };
+  try { list = otherProfiles({ configDir, home, mp, ...(win !== undefined && { win }) }); } catch { /* a list it can't read: none */ }
+  return { ...r, lines: profileLines(list, { configDir }), profiles: list.profiles };
+}
+
 /** §57.4's words for the step's notes. */
 
 /**
@@ -546,7 +772,19 @@ export function statusline(args = {}, ctx = {}, o = {}) {
   return setupStep({ noStatusline: args.statusline === false, orbitCommand: platform.statuslineCommand({ binDir: ctx.cliBin }, o) });
 }
 
-const RUN = { check, cli, config, signin, seat, statusline, status, verify };
+/**
+ * t-2463 (R21): Claude Code's auto-update for the Orbit marketplace in this Claude config folder (CLAUDE_CONFIG_DIR, else ~/.claude),
+ * through the documented user setting (autoUpdateStep above), and the other profile folders beside it whose Orbit plugin is missing or
+ * older, each with its one command (printed after the step's line; `profiles` in --json). Every device, seat or not. It never fails.
+ */
+export function autoupdate(args = {}, ctx = {}, o = {}) {
+  const c = platform.ctx(o);
+  const r = autoUpdateStep({ win: c.win });
+  ctx.profiles = r.profiles;
+  return { result: r.result, note: r.note, lines: r.lines };
+}
+
+const RUN = { check, cli, config, signin, seat, statusline, autoupdate, status, verify };
 
 /** `o`: platform.js's context for the steps (tests drive a fake Windows PC through it); none in a real run. */
 export async function run(argv, o = {}) {
@@ -566,12 +804,14 @@ export async function run(argv, o = {}) {
   const json = Boolean(args.json);
   const ctx = { seatId: null, handle: null, stationId: null, status: null, progress: (line) => process.stderr.write(`${line}\n`) };
   const steps = [];
+  const extra = new Map(); // a step's lines after its own (t-2463: autoupdate's profile list)
   let failed = null;
   for (const step of cliOnly ? CLI_ONLY_STEPS : STEPS) {
     if (failed) { steps.push({ step, result: 'skipped', note: '' }); continue; }
     try {
       const r = await RUN[step](args, ctx, o);
       steps.push({ step, result: r.result, note: r.note });
+      if (r.lines?.length) extra.set(step, r.lines);
     } catch (e) {
       const code = e instanceof StepFailed ? e.code : e.code ?? 'error';
       const raw = e instanceof StepFailed ? e.fix : `${e.message}${e.hint ? ` (${e.hint})` : ''}`;
@@ -582,10 +822,11 @@ export async function run(argv, o = {}) {
     if (!json) {
       const last = steps.at(-1);
       process.stdout.write(`${last.step}: ${last.result}${last.note ? ` · ${last.note}` : ''}\n`);
+      for (const l of extra.get(last.step) ?? []) process.stdout.write(`${l}\n`);
     }
   }
   if (json) {
-    const out = { steps, seatId: ctx.seatId, handle: ctx.handle, stationId: ctx.stationId, ...(failed && { failed }), ...(ctx.status && { status: ctx.status }) };
+    const out = { steps, seatId: ctx.seatId, handle: ctx.handle, stationId: ctx.stationId, ...(failed && { failed }), ...(ctx.status && { status: ctx.status }), ...(ctx.profiles && { profiles: ctx.profiles }) };
     process.stdout.write(`${JSON.stringify(out)}\n`);
     return failed ? 1 : 0;
   }

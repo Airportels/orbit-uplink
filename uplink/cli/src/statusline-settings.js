@@ -5,7 +5,13 @@
 //   command is saved in Orbit's own record (statusline.json's `kept`) and `orbit statusline` runs it. Orbit never wraps itself: an
 //   entry whose command is already an `orbit … statusline` is Orbit's, however often setup runs.
 // - An entry that isn't a command with a string (another type, no command) is left alone, with `why`.
-// - The file is rewritten whole and atomically (a temporary file beside the target, renamed over it, and removed on any failure),
+// - t-2821 (t-2769 SHOULD-2): an existing file keeps every byte but the values Orbit sets: the change is made in its text (a value
+//   replaced, a key added after the last one of its object, a key removed with its comma), in the file's own indent, key separator and
+//   line ends, and checked (the edited text must parse to the settings meant). Only when it can't be (an object on the way that holds a
+//   key twice, an object that both loses and gains a key, more than one key removed) is the file rewritten whole, after a copy of it as
+//   it was is kept in backups/ (settings-<the path>-<hash>.before-reformat.json); the answer's `reformatted` names that copy, and the
+//   step's note says so (REFORMAT_WORDS).
+// - The file is written atomically (a temporary file beside the target, renamed over it, and removed on any failure),
 //   with every other key as it was, its mode, its indent and its line ends kept, and a leading byte-order mark ignored (and kept). A
 //   symlinked file stays a symlink: its target is rewritten. A missing file is created (its folder too). A file that isn't valid JSON
 //   (an empty one included), isn't an object, belongs to another user, has more than one name (a hard link: t-0811, replacing it would
@@ -36,6 +42,7 @@
 // Every function takes the settings path: no test ever touches the person's real file.
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, accessSync, constants, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ensureHome, orbitHome } from './store.js';
@@ -219,6 +226,150 @@ function render(settings, f) {
   return `${f.bom ? '\uFEFF' : ''}${out}${f.finalNewline ? f.eol : ''}`;
 }
 
+// ── t-2821: the change made in the file's text ──
+/** Where a rewrite keeps the file as it was (Orbit's backups/, beside the status line's backup). */
+export const reformatBackupPath = (settingsPath) => backupPath(settingsPath).replace(/\.json$/, '.before-reformat.json');
+/** The note's words when a settings file had to be rewritten whole. */
+export const REFORMAT_WORDS = (settingsPath, copy) => `${basename(settingsPath)} was reformatted; the old file is at ${copy}`;
+
+class NoTextEdit extends Error {}
+const SCALAR_RE = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+/** `body` (JSON text, no BOM) as a tree of offsets: { type, s, e, members?: [{ key, ks, ke, v }] }. Throws NoTextEdit on anything else. */
+function jsonTree(body) {
+  let i = 0;
+  const no = () => { throw new NoTextEdit('json'); };
+  const ws = () => { while (i < body.length && (body[i] === ' ' || body[i] === '\t' || body[i] === '\n' || body[i] === '\r')) i += 1; };
+  const str = () => {
+    const s = i;
+    if (body[i] !== '"') no();
+    i += 1;
+    while (i < body.length) {
+      if (body[i] === '\\') { i += 2; continue; }
+      if (body[i] === '"') { i += 1; return { s, e: i, text: JSON.parse(body.slice(s, i)) }; }
+      i += 1;
+    }
+    return no();
+  };
+  const value = () => {
+    ws();
+    const s = i;
+    const c = body[i];
+    if (c === '{') {
+      i += 1;
+      const members = [];
+      ws();
+      if (body[i] === '}') { i += 1; return { type: 'object', s, e: i, members }; }
+      for (;;) {
+        ws();
+        const k = str();
+        ws();
+        if (body[i] !== ':') no();
+        i += 1;
+        const v = value();
+        members.push({ key: k.text, ks: k.s, ke: k.e, v });
+        ws();
+        if (body[i] === ',') { i += 1; continue; }
+        if (body[i] === '}') { i += 1; return { type: 'object', s, e: i, members }; }
+        no();
+      }
+    }
+    if (c === '[') {
+      i += 1;
+      ws();
+      if (body[i] === ']') { i += 1; return { type: 'array', s, e: i }; }
+      for (;;) {
+        value();
+        ws();
+        if (body[i] === ',') { i += 1; continue; }
+        if (body[i] === ']') { i += 1; return { type: 'array', s, e: i }; }
+        no();
+      }
+    }
+    if (c === '"') { str(); return { type: 'scalar', s, e: i }; }
+    SCALAR_RE.lastIndex = i;
+    const m = SCALAR_RE.exec(body);
+    if (!m) no();
+    i += m[0].length;
+    return { type: 'scalar', s, e: i };
+  };
+  const root = value();
+  ws();
+  if (i !== body.length) no();
+  return root;
+}
+const isPlain = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * `text` (the file as it is) with only what differs between `before` and `after` (both its parsed settings) changed in place. → the
+ * new text; throws NoTextEdit when the change can't be made that way (the caller then rewrites the file whole, after a backup).
+ */
+export function editText(text, before, after, f = formatOf(text)) {
+  const bom = text.charCodeAt(0) === 0xfeff ? '\uFEFF' : '';
+  const body = bom ? text.slice(1) : text;
+  const root = jsonTree(body);
+  if (root.type !== 'object' || !isPlain(before) || !isPlain(after)) throw new NoTextEdit('root');
+  const unit = typeof f.indent === 'number' ? ' '.repeat(f.indent) : f.indent;
+  const lineIndent = (at) => { const ls = body.lastIndexOf('\n', at - 1) + 1; const pre = body.slice(ls, at); return /^[ \t]*$/.test(pre) ? pre : null; };
+  // a value as text: one line inside an object written on one line, else JSON.stringify's lines under `indent`, in the file's line ends
+  const valueText = (v, indent, inline) => (inline ? JSON.stringify(v) : JSON.stringify(v, null, unit).replace(/\n/g, `${f.eol}${indent}`));
+  const ops = [];
+  const plan = (node, was, now, depth) => {
+    const keys = node.members.map((m) => m.key);
+    if (new Set(keys).size !== keys.length) throw new NoTextEdit('a key twice');
+    const inline = !body.slice(node.s, node.e).includes('\n');
+    const last = node.members.at(-1);
+    const memberIndent = last ? (lineIndent(last.ks) ?? unit.repeat(depth + 1)) : unit.repeat(depth + 1);
+    const sep = last ? body.slice(last.ke, last.v.s) : ': ';
+    // inline: the file's own `,` or `, ` (between its last two members; with one, `, ` when it opens with `{ `)
+    const between = node.members.length > 1 ? body.slice(node.members.at(-2).v.e, last.ks) : body[node.s + 1] === ' ' ? ', ' : ',';
+    const comma = /^[ \t]*,[ \t]*$/.test(between) ? between.trimStart() : ',';
+    const gone = node.members.filter((m) => !Object.hasOwn(now, m.key));
+    const added = Object.keys(now).filter((k) => !keys.includes(k));
+    if (gone.length > 1 || (gone.length && added.length)) throw new NoTextEdit('removed and added');
+    for (const m of node.members) {
+      if (!Object.hasOwn(now, m.key) || isDeepStrictEqual(was[m.key], now[m.key])) continue;
+      if (isPlain(was[m.key]) && isPlain(now[m.key]) && m.v.type === 'object') { plan(m.v, was[m.key], now[m.key], depth + 1); continue; }
+      ops.push({ s: m.v.s, e: m.v.e, text: valueText(now[m.key], lineIndent(m.ks) ?? unit.repeat(depth + 1), inline) });
+    }
+    if (gone.length) {
+      const at = node.members.indexOf(gone[0]);
+      if (node.members.length === 1) ops.push({ s: node.s, e: node.e, text: '{}' });
+      else if (at === 0) ops.push({ s: gone[0].ks, e: node.members[1].ks, text: '' });
+      else ops.push({ s: node.members[at - 1].v.e, e: gone[0].v.e, text: '' });
+    }
+    if (added.length) {
+      const pairs = added.map((k) => `${JSON.stringify(k)}${sep}${valueText(now[k], memberIndent, inline)}`);
+      if (!last) {
+        const close = unit.repeat(depth);
+        ops.push({ s: node.s, e: node.e, text: inline && depth > 0 ? `{ ${pairs.join(', ')} }` : `{${f.eol}${pairs.map((p) => `${memberIndent}${p}`).join(`,${f.eol}`)}${f.eol}${close}}` });
+      } else {
+        ops.push({ s: last.v.e, e: last.v.e, text: inline ? pairs.map((p) => `${comma}${p}`).join('') : pairs.map((p) => `,${f.eol}${memberIndent}${p}`).join('') });
+      }
+    }
+  };
+  plan(root, before, after, 0);
+  let out = body;
+  for (const o of ops.sort((a, b) => b.s - a.s)) out = `${out.slice(0, o.s)}${o.text}${out.slice(o.e)}`;
+  let parsed;
+  try { parsed = JSON.parse(out); } catch { throw new NoTextEdit('check'); }
+  if (!isDeepStrictEqual(parsed, after)) throw new NoTextEdit('check');
+  return `${bom}${out}`;
+}
+
+/** Keep `text` (the file as it was) as `copy`, 0600 in backups/ (0700), before a rewrite. Throws on a failure (then nothing is written). */
+function keepBeforeReformat(copy, text) {
+  mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
+  const tmp = `${copy}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, text, { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* win32 */ }
+    renameSync(tmp, copy);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* gone */ }
+    throw e;
+  }
+}
+
 /** Read and parse the settings at `target`. → { settings, exists, text, format } or { why }. */
 function readSettings(target, shown) {
   if (!existsSync(target)) return { settings: {}, exists: false, text: null, format: NEW_FORMAT };
@@ -233,15 +384,18 @@ function readSettings(target, shown) {
 }
 
 /**
- * Write `settings` to `target`, after the backup (Orbit's folder) of the old file: whole and atomically (a temporary file renamed over
- * it, removed on any failure), its mode kept. A file of another user's, or one with more than one name (a hard link), is left
- * untouched. → { why } on a failure.
+ * Write `settings` to `target`, after the backup (Orbit's folder) of the old file, atomically (a temporary file renamed over it,
+ * removed on any failure), its mode kept. t-2821: an existing file is changed in its text (editText), every other byte kept; only when
+ * that can't be done is it rewritten whole, after a copy of it as it was (`reformatted`: that copy's path). A file of another user's, or
+ * one with more than one name (a hard link), is left untouched. → { why } on a failure, { reformatted } after a rewrite, else {}.
  */
 function writeSettings(settingsPath, target, r, settings, shown) {
   let tmp = null;
   try {
     sweepSettingsTmp(target);
     let mode = 0o644;
+    let text = null;
+    let reformatted = null;
     if (r.exists) {
       const st = statSync(target);
       const uid = seams.getuid();
@@ -250,22 +404,48 @@ function writeSettings(settingsPath, target, r, settings, shown) {
       if (!writableFile(target)) return { why: `${shown} is read-only: it was left as it is` };
       saveBackup(settingsPath, r.text);
       mode = st.mode & 0o777;
+      try {
+        text = editText(r.text, JSON.parse(stripBom(r.text)), settings, r.format);
+      } catch (e) {
+        if (!(e instanceof NoTextEdit)) throw e;
+        reformatted = reformatBackupPath(settingsPath);
+        keepBeforeReformat(reformatted, r.text);
+      }
     } else {
       mkdirSync(dirname(target), { recursive: true });
     }
-    const text = render(settings, r.format);
+    if (text === null) text = render(settings, r.format);
     tmp = `${target}.orbit-${process.pid}.tmp`;
     writeFileSync(tmp, text, { mode });
     try { chmodSync(tmp, mode); } catch { /* win32 */ }
     if (seams.staged) seams.staged(tmp);
     renameSync(tmp, target);
     tmp = null;
-    return {};
+    return reformatted ? { reformatted } : {};
   } catch (e) {
     return { why: `${shown} can't be written (${e.code ?? e.message}): it was left as it is` };
   } finally {
     if (tmp) { try { unlinkSync(tmp); } catch { /* never made */ } }
   }
+}
+
+/**
+ * t-2463 (plugin auto-update): another change to the same user settings file, through the same rules (the lock, the file's own
+ * format, the backup in Orbit's folder, an atomic write, and a file it can't use left untouched). `change(settings)` edits the parsed
+ * object in place and returns { write: true, ... } to have it written, or anything else to leave the file as it is; its value comes
+ * back (without `write`). → that value; { why } when the file can't be used or written; { busy: true } when another run holds the lock.
+ */
+export function editSettings(settingsPath, change, { waitMs } = {}) {
+  return withLock(() => {
+    const target = targetOf(settingsPath);
+    if (!target) return { why: `${settingsPath} is a link to nowhere: it was left as it is` };
+    const r = readSettings(target, settingsPath);
+    if (r.why) return { why: r.why };
+    const { write, ...out } = change(r.settings) ?? {};
+    if (!write) return out;
+    const w = writeSettings(settingsPath, target, r, r.settings, settingsPath);
+    return w.why ? { why: w.why } : { ...out, ...(w.reformatted && { reformatted: w.reformatted }) };
+  }, { waitMs });
 }
 
 /**
@@ -317,7 +497,7 @@ export function installStatusline({ settingsPath, orbitCommand, keptBefore, befo
   }
   const w = writeSettings(settingsPath, target, r, settings, shown);
   if (w.why) return { changed: false, kept: null, wasOrbits, why: w.why };
-  return { changed: true, kept, wasOrbits };
+  return { changed: true, kept, wasOrbits, ...(w.reformatted && { reformatted: w.reformatted }) };
 }
 
 /**
@@ -345,7 +525,7 @@ export function removeStatusline({ settingsPath, kept = keptFor(readState(), set
   }
   const w = writeSettings(settingsPath, target, r, settings, shown);
   if (w.why) return { changed: false, restored: null, why: w.why, orbits: true }; // the file still names Orbit's command
-  return { changed: true, restored };
+  return { changed: true, restored, ...(w.reformatted && { reformatted: w.reformatted }) };
 }
 
 /** §57.4 (t-0804): the one line when the entry is Orbit's and nothing of Orbit's knows whether the person had a status line of their own. */

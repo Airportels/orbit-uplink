@@ -46,6 +46,21 @@ node orbit-uplink/uplink/cli/bin/orbit.js setup
 Running it again is safe, and it is how you repair a device. `--json` prints one JSON object (`steps`, `seatId`, `handle`,
 `stationId`, and `failed: { step, code, fix }` when a step failed). It never prints a key, a token or an email address.
 
+**The plugin keeps itself up to date (0.21.16).** Before `status`, the `autoupdate` step (also in `--cli-only`, so
+`/orbit:orbit-update` runs it) turns on Claude Code's auto-update for the Orbit marketplace, in the user settings of
+`CLAUDE_CONFIG_DIR`, else `~/.claude`: `"extraKnownMarketplaces": { "<marketplace>": { "source": …, "autoUpdate": true } }`
+([settings reference](https://code.claude.com/docs/en/settings-reference#extraknownmarketplaces); third-party marketplaces
+default to off). The source is the one Claude Code already knows (`plugins/known_marketplaces.json`, read, never written). It
+says so once, with how to turn it off (`/plugin` → Marketplaces → the marketplace → auto-update off); an auto-update turned off
+there stays off, later runs leave it alone, and a marketplace you haven't added is left as it is. When the marketplace was only
+in `known_marketplaces.json`, the step says it is now declared in your user settings, and that deleting
+`extraKnownMarketplaces.<marketplace>` there removes it. A project's own `.claude/settings.json` or `.claude/settings.local.json`
+that declares the marketplace itself decides for that project (Claude Code takes its entry whole): the step says so, and names
+the file when the folder it runs in has one without `autoUpdate: true` (it changes no project file). The step then lists the other
+Claude Code profile folders beside that one (and `~/.claude`) that have no Orbit plugin, or an older one, each with the one
+command that adds or updates it there (in PowerShell, one line that puts the window's own `CLAUDE_CONFIG_DIR` back afterwards and
+stops after a step that fails). It installs nothing in them.
+
 Two cases where the line in `~/.zshenv` isn't enough:
 
 - **macOS `path_helper`:** a login zsh runs `/etc/zprofile` after `~/.zshenv`, and its `path_helper` puts the system folders,
@@ -232,8 +247,11 @@ leaves it (`orbit statusline on` tries again).
   (`spend-mark.json`, `spend-pending.json`), a send that fails keeps its counts for the next one, and a session with tokens to send
   but no meter change sends them at most once a minute. It never slows the line: the line never waits on the network, and a send
   that fails is dropped (the next change sends).
-- **The file:** setup rewrites it whole, with every other setting as it was, and its indent, line ends and byte-order mark kept; a
-  file with a second name (a hard link) is left alone, as any file Orbit can't use: setup says why. The backup of your own file is in
+- **The file:** setup changes only the `statusLine` key in its text, every other byte as it was (0.21.16); only when it can't (a
+  key written twice, say) does it rewrite the file whole, its indent, line ends and byte-order mark kept, after a copy of the file
+  as it was in Orbit's `backups/` (`…before-reformat.json`), and it says so: "settings.json was reformatted; the old file is at
+  <path>". The `autoupdate` step writes the same way. And a file with a second name (a hard link) is left alone, as any file
+  Orbit can't use: setup says why. The backup of your own file is in
   Orbit's folder (`backups/`, readable only by you; `orbit statusline status` says where), never beside your settings: the first
   copy that holds a status line of your own is never overwritten. Orbit writes its own record before it changes the file, so the
   file never changes without it. A file that isn't valid JSON, belongs to another user (a setup run under `sudo`), or can't be
@@ -269,13 +287,18 @@ Mission Control shows it beside the Orbiters' tasks, with its reports and what i
   `orbit task start --title "…"` as the way on (Read, Grep and Glob always work); when Claude ends a turn that changed something and
   has not reported, it is asked once to run `orbit task report` (Claude Code's `stop_hook_active` ends it there).
 - **They never stop your work.** A hook never calls Mission Control, gets 8 seconds, and on any error lets the tool through and
-  counts a skip, sent with the next report. When `orbit task start` can't reach Mission Control, gets an error from it, or finds
-  the session isn't tracked there, it says so and exits 0, and for the next 15 minutes the tools go through without a task (one
+  counts a skip, sent with the next report. When `orbit task start` finds the session isn't tracked at Mission Control (404
+  `session_not_tracked`) and you haven't untracked it, it registers the session as the SessionStart hook does and starts once more
+  (0.21.16). When it can't reach Mission Control, gets an error from it, or the session still isn't tracked there, it says so and exits 0, and for the next 15 minutes the tools go through without a task (one
   line and one skip a turn); then it asks again. `orbit task done … && orbit task start …` passes as one command. They do nothing until this computer has a ground seat and has seen Mission Control
   0.21.13 or later in the last hour, nor where the CLI is older than the plugin's hooks.
 - **Off:** `orbit session untrack` turns them off for this Claude Code session (on this computer first, even when Mission Control
   can't be reached), and no spend is read or sent for it; `orbit session track` turns them back on, and what the session spent
   while off is never sent.
+- **A slow start (0.21.16).** When the SessionStart hook's `groundSession` start gets no answer in 1.5 seconds, the block is
+  printed at once and a detached `orbit session start --retry` sends the same start a few more times over about 30 seconds (it
+  prints nothing and stops at the first answer or refusal, or once something else has bound the session). The start waits in
+  Orbit's folder (`sessions/starts/`) until then, and `orbit task start` uses it if the session still isn't tracked.
 
 ## Rings and updates
 
