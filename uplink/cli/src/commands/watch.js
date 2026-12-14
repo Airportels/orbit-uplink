@@ -5,6 +5,9 @@
 // §52.7 (v0.15.0): the watch runs as this Claude session's identity and wakes only for its rings (src/watch.js). `--since last` is
 // per identity, $ORBIT_HOME/last-ring/<gsId>.json; the old last-ring.json is the default's mark until the default has its own (an
 // upgrade neither replays nor skips a ring). Against Mission Control 0.14.0 (no identity) last-ring.json is the mark, as before.
+// §74.4.3 (Uplink 0.21.17): --timeout has a floor of WATCH_FLOOR_S (60 s): 1–59 waits 60 s and says so in one line on stderr; 0 or
+// no flag waits without a limit, as before; anything else (not a whole number, below 0, the flag with no value) is a usage error,
+// exit 2, before the seat is read. A watch is how a session waits for its ring (never a timer that re-reads the inbox).
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -14,6 +17,26 @@ import { keepAwakeWords } from '../platform.js';
 import { writeFileSync, chmodSync, writeSync } from 'node:fs';
 
 const SKEW_MS = 2000; // clocks differ a little between Mission Control and this device
+/** §74.4.3: the least a --timeout waits, in seconds. */
+export const WATCH_FLOOR_S = 60;
+/**
+ * The floor in force: WATCH_FLOOR_S, or ORBIT_TEST_WATCH_FLOOR_S (a whole number) when ORBIT_TEST_MODE is set (tests only, TESTING.md).
+ * t-2910 (t-2896 SHOULD-1): without ORBIT_TEST_MODE the variable changes nothing, so a person's environment can't lower the floor.
+ */
+export const watchFloorS = (env = process.env) => (env.ORBIT_TEST_MODE && /^\d+$/.test(env.ORBIT_TEST_WATCH_FLOOR_S ?? '') ? Number(env.ORBIT_TEST_WATCH_FLOOR_S) : WATCH_FLOOR_S);
+
+/**
+ * §74.4.3: --timeout's value (`args.timeout`: undefined without the flag, true for the flag with no value, else its text) → { seconds,
+ * raised } (seconds 0: no limit; raised: it was 1 to floor − 1 and waits the floor), or null when it is a usage error.
+ */
+export function watchTimeout(raw, floor = watchFloorS()) {
+  if (raw === undefined) return { seconds: 0, raised: false };
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) return null;
+  if (n === 0) return { seconds: 0, raised: false };
+  return n < floor ? { seconds: floor, raised: true } : { seconds: n, raised: false };
+}
 
 const OLD_MARK = () => join(orbitHome(), 'last-ring.json');
 const GS_ID_RE = /^gs-[a-z0-9-]{1,120}$/; // an identity id is a file name here: nothing else reaches the path
@@ -54,6 +77,13 @@ export function watchExitCode(e) {
 
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'quiet'] });
+  const timeout = watchTimeout(args.timeout); // §74.4.3: a usage error before anything else
+  if (!timeout) {
+    writeSync(2, `orbit watch: --timeout must be a whole number of seconds: 0 (or no flag) waits without a limit, 1–${WATCH_FLOOR_S - 1} waits ${WATCH_FLOOR_S} s\n`);
+    if (args.json) writeSync(1, JSON.stringify({ error: 'usage', message: '--timeout must be a whole number of seconds' }) + '\n');
+    process.exit(2);
+  }
+  if (timeout.raised) writeSync(2, `orbit watch: --timeout ${args.timeout} is below the floor: waiting ${timeout.seconds} s\n`);
   let seat;
   try {
     seat = requireSeat();
@@ -67,7 +97,7 @@ export async function run(argv) {
   // §52.7: `last` is the identity's own mark, known once mintRtdbToken has named the identity
   const sinceMs = args.since === 'last' ? (identity) => lastRingAt(identity) ?? fallback
     : args.since && args.since !== true ? Date.parse(String(args.since)) || fallback : fallback;
-  const timeoutMs = args.timeout && args.timeout !== true ? Number(args.timeout) * 1000 : 0;
+  const timeoutMs = timeout.seconds * 1000;
   const say = (m) => { if (!args.quiet) writeSync(1, m + '\n'); };
   const awake = keepAwakeWords(); // §37 W20: the platform's words (darwin's as before; win32's Settings path)
 

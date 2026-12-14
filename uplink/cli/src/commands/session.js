@@ -387,14 +387,19 @@ export async function startHook() {
     const plain = isPlainMarked(); // V179: no start call for a Claude session that runs as a plain terminal
     let otherSeat = plain;
     let unanswered = false; // t-2463: no answer in HOOK_MS (or a 5xx): kept, and retried in the background once the block is out
+    // §74.4.4 (Uplink 0.21.17): one listTasks { createdBy: 'me' } on a session's start. Before it, this hook asked it with the open
+    // states (OPEN) and collectStatus asked it again with ['delivered', 'blocked']; OPEN holds both, so this call is kept and status
+    // reads its delivered and blocked tasks from the same answer (a failure is status' error as before, and no session lines here).
+    const created = mc ? mc.call('listTasks', { createdBy: 'me', states: OPEN }, { session: false }) : null;
+    created?.catch(() => null); // read below, each reader with its own catch: never an unhandled rejection
     const [answer, status, tasks] = await Promise.all([
       mc && !plain ? mc.call('groundSession', body).catch((e) => {
         if (e?.code === 'session_other_seat') otherSeat = true;
         else if (csid && retryable(e)) unanswered = true;
         return null;
       }) : null, // unreachable, or older than 0.15.0: no session line
-      collectStatus({ hook: true, timeoutMs: HOOK_MS, session: false }),
-      mc ? mc.call('listTasks', { createdBy: 'me', states: OPEN }, { session: false }).catch(() => null) : null,
+      collectStatus({ hook: true, timeoutMs: HOOK_MS, session: false, created }),
+      created ? created.catch(() => null) : null,
       mc && isGroundSeat(seat) && !keptContract() ? refreshContract(mc) : null, // §70.3: the contract the hooks act on, kept an hour
     ]);
     const sessionLines = !seat ? [] : otherSeat ? [OTHER_SEAT_LINE] : startLines({ answer, tasks: Array.isArray(tasks) ? tasks : tasks?.tasks, seat });

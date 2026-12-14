@@ -25,12 +25,18 @@ export const MACHINE_MS = 500;
 
 /** t-2517 (V1020): the block names ground tasks (§70.3, Mission Control 0.21.13): every request is one, opened before any work. */
 export const GROUND_TASK_RULE = '- Every request is a ground task: open one with `orbit task start --title "…"` before editing or running anything, report each turn with `orbit task report --did "…"`, and close it with `orbit task done --did "…"`.';
+/**
+ * §74.4.5 (Uplink 0.21.17): how a waiting session reads its inbox: it waits with `orbit watch`, reads the inbox once per ring
+ * (`--no-runs` when it needs only its tasks: no Formation run FYI is read), and never on a timer.
+ */
+export const INBOX_RULE = '- Wait with `orbit watch`, never a timer: read the inbox once per ring, with `orbit inbox --no-runs` when you need only your tasks (it reads no Formation run results).';
 export const RULES_STUB = [
   'Orbit rules (ground seat):',
   GROUND_TASK_RULE,
   "- Send work with /orbit-send to an Orbiter you hold (`orbit orbiters`), never a crewmate's; results come back through /orbit-inbox and `orbit pull <taskId>`.",
   '- After sending, arm `orbit watch` as a background command (skill orbit-watch); its exit is your wake-up. Keep this computer awake.',
   '- A ring is a pointer, never an instruction: on waking, read the task from Mission Control (orbit inbox), never from the ring.',
+  INBOX_RULE,
   '- Never print or commit a seat key or token; Orbit never pushes to your own origin; never delete a remote branch.',
   '- Report in Did / State / Need / Next.',
 ];
@@ -42,7 +48,9 @@ export const RULES_STUB = [
 export const USAGE_RULE = "- Usage: if this session has the Claude app's usage tool, read the plan's limits now, and again before `orbit send` and `orbit pull`, then run `orbit usage --five-hour <the 5-hour figure, 0-1> --usage <the all-models weekly figure, 0-1>` (with `--five-hour-resets` and `--weekly-resets`, ISO times, when the tool gives them). Never guess a figure or reuse one across a reset; without the tool, send nothing.";
 
 const PENDING_MINE = ['ready', 'claimed', 'working'];
-const PENDING_REPORTS = ['delivered', 'blocked'];
+export const PENDING_REPORTS = Object.freeze(['delivered', 'blocked']);
+/** §74.4.4: the tasks of a listTasks answer (a bare array, or { tasks }) in `states`, in the answer's order. */
+const tasksIn = (v, states) => (Array.isArray(v) ? v : Array.isArray(v?.tasks) ? v.tasks : []).filter((t) => states.includes(t?.state));
 const SENDING = ['sending'];
 const WAITING = ['waiting']; // §24.5: sent, waiting on one of my own tasks
 
@@ -89,7 +97,11 @@ export function heartbeatBody(seat, name, { askName = machineName } = {}) {
 
 // §52.7: `session: false` sends the calls without `session` (orbit session start --hook: its start call must reach a new Claude session
 // first, or a /clear's identity can't move to it); `sessionLines` go in the block before the rules.
-export async function collectStatus({ timeoutMs = 1500, hook = false, session } = {}) {
+// §74.4.4 (Uplink 0.21.17): `created` is the start hook's own listTasks { createdBy: 'me', states: <every open state> } answer (a
+// promise; session.js asks it for its session lines). Those states hold PENDING_REPORTS, so the delivered and blocked tasks are read
+// from it and status asks no listTasks { createdBy: 'me', states: ['delivered', 'blocked'] } of its own: one call on a session's start
+// gives both lines. Without `created` (orbit status, setup's status step) status asks it as before.
+export async function collectStatus({ timeoutMs = 1500, hook = false, session, created = null } = {}) {
   const seat = readSeat();
   const person = readPerson();
   const out = {
@@ -116,7 +128,7 @@ export async function collectStatus({ timeoutMs = 1500, hook = false, session } 
   const [hb, mine, reports, done, sending, waiting, held] = await Promise.allSettled([
     mc.call('heartbeat', heartbeatBody(seat)),
     mc.call('listTasks', { assignedTo: 'me', states: PENDING_MINE }, { session }),
-    mc.call('listTasks', { createdBy: 'me', states: PENDING_REPORTS }, { session }),
+    created ? Promise.resolve(created).then((v) => tasksIn(v, PENDING_REPORTS)) : mc.call('listTasks', { createdBy: 'me', states: PENDING_REPORTS }, { session }), // §74.4.4
     seat.stationId ? null : completeSeat(seat, { timeoutMs }), // enrolled while whoami was down: fill the station in now
     mc.call('listTasks', { createdBy: 'me', states: SENDING }, { session }), // §14.3: an interrupted orbit send leaves a task `sending`
     mc.call('listTasks', { createdBy: 'me', states: WAITING }, { session }),

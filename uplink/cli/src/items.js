@@ -154,31 +154,61 @@ export function landedWords(l) {
 }
 
 /**
- * §56.9 R19 (t-1742): the caller's open run-result FYIs, newest first: listItems' FYIs, every page (100 a page, oldest first
- * (§20.4), so a new result is on the last page; at most RESULT_PAGES pages), kept to the result ones.
- * → [{ itemId, taskId, runId, formation: { id, name }, title, why, link, createdAt }].
+ * §56.9 R19 (t-1742): the caller's open run-result FYIs, newest first: listItems' FYIs, every page (100 a page; at most RESULT_PAGES
+ * pages), kept to the result ones (isRunResult, isLanding: the caller's filter stays, whatever the server answers).
+ * §74.2 (Uplink 0.21.17): each page also asks `formationKinds: ["result", "landed"]`. Mission Control 0.21.16 answers the run rows
+ * alone, newest first, usually in one page; an older one ignores the key and pages every FYI as before (oldest first, §20.4): the
+ * rows are the same either way.
+ * §74.4.2: a page that fails or passes the client's limit stops the read and keeps the FYIs read before it:
+ * → { items, error } (error null, or { page (1-based), code (Mission Control's code, or "timeout"), cause (the error) }).
+ * t-2910 (t-2896 NIT-4): RESULT_PAGES pages read with a `next` still to follow is said too: error { code: "cap", pages }.
+ * → [{ itemId, taskId, runId, formation: { id, name }, title, why, link, createdAt }] (listRunResults; listRunFyis adds landings).
  */
 export const RESULT_PAGES = 20;
+export const RUN_FORMATION_KINDS = Object.freeze(['result', 'landed']);
 async function openFyis(mc, stationId) {
   const all = [];
   let cursor;
+  let error = null;
   for (let page = 0; page < RESULT_PAGES; page++) {
-    const r = await mc.call('listItems', { stationId, kinds: ['fyi'], limit: 100, ...(cursor && { cursor }) });
+    let r;
+    try {
+      r = await mc.call('listItems', { stationId, kinds: ['fyi'], formationKinds: [...RUN_FORMATION_KINDS], limit: 100, ...(cursor && { cursor }) });
+    } catch (e) {
+      error = { page: page + 1, code: e?.timedOut ? 'timeout' : (e?.code ?? 'error'), cause: e };
+      break;
+    }
     all.push(...(r?.items ?? []));
     if (!r?.next) break;
     cursor = r.next;
+    if (page === RESULT_PAGES - 1) error = { code: 'cap', pages: RESULT_PAGES }; // more pages than it reads
   }
-  return all.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+  return { items: all.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0)), error };
 }
 const rowOf = (it) => ({ itemId: it.id, taskId: it.taskId ?? null, runId: it.formation.runId ?? null, formation: { id: it.formation.id ?? null, name: it.formation.name ?? null }, title: it.title, why: it.why ?? null, link: it.link ?? null, createdAt: it.createdAt ?? null });
+/**
+ * The result rows; a failed page throws its error, as before §74.4.2 (only the inbox shows a partial read: listRunFyis). The cap
+ * throws nothing (the rows read, as before). t-2910 (t-2896 NIT-1): kept, with its rethrow pinned (test/inbox-reads.test.mjs).
+ */
 export async function listRunResults(mc, stationId) {
-  return (await openFyis(mc, stationId)).filter(isRunResult).map(rowOf);
+  const { items, error } = await openFyis(mc, stationId);
+  if (error?.cause) throw error.cause;
+  return items.filter(isRunResult).map(rowOf);
 }
-/** §56.9 R19 and §73.7: the result FYIs and the landing FYIs (each newest first, + `landed`), from one read of the open FYIs. */
+/**
+ * §56.9 R19 and §73.7: the result FYIs and the landing FYIs (each newest first, + `landed`), from one read of the open FYIs.
+ * §74.4.2: + `error` ({ page, code }) when a page failed: the rows are those read before it.
+ */
 export async function listRunFyis(mc, stationId) {
-  const all = await openFyis(mc, stationId);
-  return { results: all.filter(isRunResult).map(rowOf), landings: all.filter(isLanding).map((it) => ({ ...rowOf(it), landed: { ...it.landed } })) };
+  const { items: all, error } = await openFyis(mc, stationId);
+  return {
+    results: all.filter(isRunResult).map(rowOf),
+    landings: all.filter(isLanding).map((it) => ({ ...rowOf(it), landed: { ...it.landed } })),
+    ...(error && { error: error.code === 'cap' ? { code: 'cap', pages: error.pages } : { page: error.page, code: error.code } }),
+  };
 }
+/** §74.4.2: the line above a partial read's run rows (t-2910: the cap's own words). */
+export const runsErrorLine = (e) => (e.code === 'cap' ? `run results: not all read (more than ${e.pages} pages)` : `run results: not all read (page ${e.page}: ${e.code})`);
 /** §73.7: the landing rows: the run, its Formation, then the repo, the PR, the sha (12), the method and who merged (landedWords). */
 export function formatLandings(landings) {
   if (!landings.length) return [];

@@ -103,7 +103,9 @@ orbit orbiters [--station s] [--json]                 the Orbiters you hold: id,
 orbit orbiters update <id> [--station s] [--json]     ask Mission Control to update that Orbiter's Uplink (one you may update)
 orbit orbiters update --all [--include-spares] [--station s] [--json]
                                                       every Orbiter of the station (the owner); spares only with --include-spares
-orbit inbox [--json] [--all] [--fyi]                  your open items first (most urgent first), then your tasks, newest first
+orbit inbox [--json] [--all] [--fyi] [--no-runs]      your open items first (most urgent first), then your tasks, newest first
+                                                      --no-runs: no Formation run results or landings (a cheaper read when you need only
+                                                      your tasks); read it once per ring, never on a timer
 orbit answer <itemId> [<optionId | "text">]           answer one of your items; a note on its task, and the seat is rung
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
 orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home
@@ -115,6 +117,7 @@ orbit cancel <taskId>                                 a blocked task of yours: a
 orbit session new <name> | use <name> [--take-over] | default | list | retire <name> | untrack | track
                                                       this Claude Code session's identity (Mission Control 0.15.0)
 orbit watch [--timeout <s>] [--since last] [--json]   wait for a ring for this seat, print it, exit (a background command)
+                                                      --timeout: 60 s or more (1–59 waits 60 s); 0 or none waits without a limit
 orbit status [--hook] [--json]                        seat, station, version, update notice, pending counts
 orbit statusline [off | on | status [--json]]         Claude Code's status line (below): off puts your own back, on turns Orbit's back
 orbit usage [--usage n] [--five-hour n] [--weekly-resets iso] [--five-hour-resets iso] [--model id] [--effort e] [--json]

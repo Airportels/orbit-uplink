@@ -88,7 +88,7 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit runs [--done | --all] [--limit N] [--json]     the Formation runs I sent (§73.6, Mission Control 0.21.15): id, state, the current
                                                        step and its Orbiter, title, Formation, when it started; open ones unless --done/--all
   orbit run <runId> [--json]                           one run: where it works, its settings, its steps, its result and landing
-  orbit inbox [--json] [--all] [--fyi]                 my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
+  orbit inbox [--json] [--all] [--fyi] [--no-runs]     my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
                                                        answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
                                                        a note on its task, and the seat is rung. Yours to run: a session answers only when you tell it to
@@ -111,7 +111,7 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        tasks ring only it; the default is everyone else's. new, use, untrack and track need
                                                        a Claude Code session; use exits 3 when another active tab holds the name.
                                                        orbit session start --hook is the plugin's start hook's (the block, by identity)
-  orbit watch [--timeout <s>] [--json]                 block until a ring for this seat, print it, exit (background command)
+  orbit watch [--timeout <s>] [--json]                 block until a ring for this seat, print it, exit (background command; --timeout 60 s or more, 0 or none: no limit)
   orbit status [--hook] [--json]                       seat, station, version, pending counts (a ground seat also tells Mission Control this computer's name)
   orbit statusline [off | on | status [--json]]        Claude Code's status line: reads this device's two usage meters (5 hours, the week), sends
                                                        them for a ground seat when they change, and shows your own status line (kept) or Orbit's;

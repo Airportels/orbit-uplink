@@ -116,9 +116,18 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
       });
     } catch (e) {
       const why = e.name === 'TimeoutError' ? `no answer within ${timeoutMs} ms` : e.cause?.code ?? e.message;
-      throw new McError(0, 'unreachable', `Mission Control unreachable at ${base} (${why})`);
+      const err = new McError(0, 'unreachable', `Mission Control unreachable at ${base} (${why})`);
+      if (e.name === 'TimeoutError') err.timedOut = true; // §74.4.2: the call passed the client's limit (timeoutMs)
+      throw err;
     }
-    text = await res.text();
+    try {
+      text = await res.text();
+    } catch (e) { // t-2910 (t-2896 NIT-2): the limit can pass while the body streams: the same refusal, still a timeout
+      const why = e.name === 'TimeoutError' ? `no answer within ${timeoutMs} ms` : e.cause?.code ?? e.message;
+      const err = new McError(0, 'unreachable', `Mission Control unreachable at ${base} (${why})`);
+      if (e.name === 'TimeoutError') err.timedOut = true;
+      throw err;
+    }
     if (!(misrouteRetry() && res.status === 200 && text === MISROUTED) || i >= MISROUTE_RETRIES) break;
     process.stderr.write(`# emulator misroute: ${fn} got the tick trigger's answer; sent again\n`);
     await new Promise((r) => setTimeout(r, 25));

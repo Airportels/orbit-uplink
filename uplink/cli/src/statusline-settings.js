@@ -316,7 +316,8 @@ export function editText(text, before, after, f = formatOf(text)) {
   const plan = (node, was, now, depth) => {
     const keys = node.members.map((m) => m.key);
     if (new Set(keys).size !== keys.length) throw new NoTextEdit('a key twice');
-    const inline = !body.slice(node.s, node.e).includes('\n');
+    // t-2910 (t-2834 NIT-3): a root `{}` is written multi-line (it has no line of its own to follow)
+    const inline = !(depth === 0 && !node.members.length) && !body.slice(node.s, node.e).includes('\n');
     const last = node.members.at(-1);
     const memberIndent = last ? (lineIndent(last.ks) ?? unit.repeat(depth + 1)) : unit.repeat(depth + 1);
     const sep = last ? body.slice(last.ke, last.v.s) : ': ';

@@ -17,13 +17,17 @@
 // out; the FYI isn't listed again among the items). A landing FYI (formation.kind "landed") is listed in the default view as a
 // landed row with the repo, the PR, the sha (12), the method and who merged (t-2066, V955: no method words when Mission Control sends
 // null, for auto or a person's merge; landed.why when it sends one); `--json` adds `landings` when there is one.
+// §74.4 (Uplink 0.21.17): `--no-runs` leaves out the run results and landings and asks for no FYI page (for a session that needs only
+// its tasks): a line says they were left out, and `--json` gives `results: null`, `landings: null` and `runs: "skipped"`. A run FYI
+// page that fails or passes the client's limit keeps the rows read before it, under the line `run results: not all read (page N:
+// <code or timeout>)`; `--json` adds `runsError` ({ page, code }); the exit code stays 0.
 import { parseArgs } from '../args.js';
 import { readBinding, claudeSessionId } from '../session.js';
 import { requireSeat, readPerson, isGroundSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
-import { formatItems, formatResults, formatLandings, isRunResult, isLanding, listMyItems, listRunFyis, withItemHints } from '../items.js';
+import { formatItems, formatResults, formatLandings, isRunResult, isLanding, listMyItems, listRunFyis, runsErrorLine, withItemHints } from '../items.js';
 
 // §53.3, §53.4, §53.8 (v0.16.0): relayed tasks (Task.relay) come first, marked "relayed from the Console <when>"; run as the identity
 // that owns one, the inbox sends unstickTask { action: 'seen' } once for each relay it shows that isn't marked, after printing, and a
@@ -122,23 +126,25 @@ async function digestsOf(mc, tasks) {
 }
 
 /**
- * The person's open items (one page, Mission Control's order) → { items, handles, more }, or { items: null, error } when there is
- * no sign-in or the call failed: the tasks still show.
+ * The person's open items (one page, Mission Control's order) → { items, handles, more, results, landings, runsError? }, or
+ * { items: null, error } when there is no sign-in or the call failed: the tasks still show. §74.4.1: `runs` false reads no run FYI
+ * (results and landings null, `runs: "skipped"`); §74.4.2: `runsError` ({ page, code }) when a run FYI page failed.
  */
-export async function fetchItems(args, { fyi = false, limit = 50 } = {}) {
+export async function fetchItems(args, { fyi = false, limit = 50, runs = true } = {}) {
+  const skipped = runs ? {} : { runs: 'skipped' };
   const person = readPerson();
-  if (!person) return { items: null, error: { code: 'not_signed_in', message: 'no person sign-in on this device', hint: 'run: orbit login' } };
+  if (!person) return { items: null, error: { code: 'not_signed_in', message: 'no person sign-in on this device', hint: 'run: orbit login' }, ...skipped };
   try {
     const stationId = stationFor(args, person);
     const mc = personClient(await getIdToken());
     const [r, fyis] = await Promise.all([
       listMyItems(mc, stationId, { fyi, limit }),
-      listRunFyis(mc, stationId).catch(() => null), // §56.9 R19, §73.7: never fails the items
+      runs ? listRunFyis(mc, stationId).catch(() => null) : null, // §56.9 R19, §73.7: never fails the items; §74.4.1: none with --no-runs
     ]);
-    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results: fyis?.results ?? null, landings: fyis?.landings ?? null };
+    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results: fyis?.results ?? null, landings: fyis?.landings ?? null, ...(fyis?.error && { runsError: fyis.error }), ...skipped };
   } catch (e) {
     withItemHints(e);
-    return { items: null, error: { code: e.code ?? 'error', message: e.message, ...(e.hint && { hint: e.hint }) } };
+    return { items: null, error: { code: e.code ?? 'error', message: e.message, ...(e.hint && { hint: e.hint }) }, ...skipped };
   }
 }
 
@@ -212,16 +218,20 @@ export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {})
   return lines.join('\n');
 }
 
+/** §74.4.1: the line `orbit inbox --no-runs` prints where the run rows would be. */
+export const RUNS_SKIPPED_LINE = 'run results and landings: left out (--no-runs); orbit inbox without it lists them';
+
 const num = (v, dflt) => (v !== undefined && v !== true ? Number(v) : dflt);
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'all', 'fyi'] });
+  const args = parseArgs(argv, { booleans: ['json', 'all', 'fyi', 'runs'] });
+  const runs = args.runs !== false; // §74.4.1: --no-runs
   const seat = requireSeat();
   const itemsLimit = num(args['items-limit'], 50);
   if (!Number.isInteger(itemsLimit) || itemsLimit < 1 || itemsLimit > 100) throw Object.assign(new Error('--items-limit must be an integer from 1 to 100'), { exitCode: 2 });
   const [fetched, items] = await Promise.all([
     fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all) }),
-    fetchItems(args, { fyi: Boolean(args.fyi), limit: itemsLimit }),
+    fetchItems(args, { fyi: Boolean(args.fyi), limit: itemsLimit, runs }),
   ]);
   const order = bySession(fetched, items.items, seat); // §52.7
   const tasks = order.tasks;
@@ -236,7 +246,8 @@ export async function run(argv) {
       items: items.items,
       ...(items.items ? { handles: items.handles, ...(items.more && { more: true }) } : { itemsError: items.error }),
       results: items.results ?? null, // §56.9 R19
-      ...(items.landings?.length && { landings: items.landings }), // §73.7: only when there is one
+      ...(runs ? items.landings?.length && { landings: items.landings } : { landings: null, runs: 'skipped' }), // §73.7: only when there is one; §74.4.1
+      ...(items.runsError && { runsError: items.runsError }), // §74.4.2
       tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }) })),
     }, null, 2));
     await seenAfter(tasks, order, seat);
@@ -245,7 +256,11 @@ export async function run(argv) {
   const results = items.results ?? [];
   const landings = items.landings ?? [];
   const shown = new Set([...allResults, ...landings].map((r) => r.itemId)); // §56.9 R19, §73: a result or landed row (or a reported task) isn't listed again among the FYIs
-  const out = [...formatResults(results), ...(results.length ? [''] : []), ...formatLandings(landings), ...(landings.length ? [''] : [])];
+  const out = [
+    ...(runs ? [] : [RUNS_SKIPPED_LINE, '']), // §74.4.1
+    ...(items.runsError ? [runsErrorLine(items.runsError)] : []), // §74.4.2: above the rows read before the failed page
+    ...formatResults(results), ...(results.length ? [''] : []), ...formatLandings(landings), ...(landings.length || items.runsError ? [''] : []),
+  ];
   out.push(...(items.items
     ? formatItems(items.items.filter((it) => !((isRunResult(it) || isLanding(it)) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`]));

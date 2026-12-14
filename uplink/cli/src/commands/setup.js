@@ -607,7 +607,7 @@ export function decide(settings, mp, known) {
   if (entry?.autoUpdate !== undefined && typeof entry.autoUpdate !== 'boolean') return { why: `its ${key}.${mp}.autoUpdate isn't true or false` };
   const on = entry?.autoUpdate ?? (typeof known?.autoUpdate === 'boolean' ? known.autoUpdate : undefined); // the docs' order
   if (on === false) return { off: true };
-  if (on === true) return { already: true };
+  if (on === true) return { already: true, from: entry?.autoUpdate !== undefined ? 'settings' : 'known' }; // t-2910 (t-2834 NIT-2): where it came from
   const source = isObj(entry?.source) ? entry.source : isObj(known?.source) ? known.source : null;
   if (!source) return { notAdded: true };
   settings[key] = { ...(all ?? {}), [mp]: { ...(entry ?? {}), source, autoUpdate: true } };
@@ -659,7 +659,9 @@ export function turnOnAutoUpdate({ configDir = claudeConfigDir(), mp = marketpla
   let over = [];
   try { over = projectOverrides(mp, cwd); } catch { over = []; }
   const tail = `${offHint(mp)}; ${overrideWords(mp, over)}`;
-  if (r.already) return { result: 'already', note: `Claude Code keeps the Orbit plugin up to date (auto-update on for the ${mp} marketplace in ${settingsPath}); ${tail}` };
+  // t-2910 (t-2834 NIT-2): the file the "on" came from: the settings entry, or known_marketplaces.json (the /plugin toggle)
+  const from = r.from === 'known' ? `${join(configDir, 'plugins', 'known_marketplaces.json')} (the /plugin toggle)` : settingsPath;
+  if (r.already) return { result: 'already', note: `Claude Code keeps the Orbit plugin up to date (auto-update on for the ${mp} marketplace in ${from}); ${tail}` };
   const declared = r.declared ? `; the ${mp} marketplace is now declared in ${settingsPath} (${r.declared}); to remove that, delete ${r.declared} from it (auto-update then follows /plugin's toggle)` : ''; // t-2821 (NIT-3)
   const reformatted = r.reformatted ? `; ${REFORMAT_WORDS(settingsPath, r.reformatted)}` : ''; // t-2821 (SHOULD-2)
   return { result: 'done', note: `Claude Code now keeps the Orbit plugin up to date: auto-update is on for the ${mp} marketplace in ${settingsPath}${declared}${reformatted}; ${tail}` };
