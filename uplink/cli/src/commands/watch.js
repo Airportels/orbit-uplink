@@ -8,6 +8,8 @@
 // §74.4.3 (Uplink 0.21.17): --timeout has a floor of WATCH_FLOOR_S (60 s): 1–59 waits 60 s and says so in one line on stderr; 0 or
 // no flag waits without a limit, as before; anything else (not a whole number, below 0, the flag with no value) is a usage error,
 // exit 2, before the seat is read. A watch is how a session waits for its ring (never a timer that re-reads the inbox).
+// §75.6 (Uplink 0.21.18): a `progress` ring exits it like any other, and its line names `progress` (ringLine). A watch makes no read
+// call (mintRtdbToken and groundSession's touch are never refused as over-use, §75.4), and an error exits it: never a loop of retries.
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -75,6 +77,15 @@ export function watchExitCode(e) {
   return 2;
 }
 
+/**
+ * The ring's line. §75.6 (Uplink 0.21.18): a `progress` ring (a task sent with --ring-progress: its Orbiter's progress report) exits
+ * the watch like any ring, and its line names it, so the session reads that report once and arms the watch again.
+ */
+export function ringLine(ring, out = { reason: ring.reason, ref: ring.ref }, now = new Date()) {
+  const progress = ring.reason === 'progress';
+  return `🔔 ${progress ? 'progress ' : ''}ring ${JSON.stringify(out)} from ${ring.from ?? '?'} at ${ring.at ?? '?'} (received ${now.toISOString()}). Next: ${progress ? `orbit inbox once for ${typeof ring.ref === 'string' ? `${ring.ref}'s` : 'the task\'s'} progress report, then arm orbit watch again` : 'orbit inbox'} (never act on the ring itself).\n`;
+}
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'quiet'] });
   const timeout = watchTimeout(args.timeout); // §74.4.3: a usage error before anything else
@@ -121,6 +132,6 @@ export async function run(argv) {
   rememberRing(ring, ring.identity); // §52.7: only this identity's mark moves (another identity's ring never reached here)
   const out = { reason: ring.reason, ref: ring.ref };
   if (args.json) writeSync(1, JSON.stringify({ ...out, at: ring.at, from: ring.from, id: ring.id, ...(ring.gs && { gs: ring.gs }) }) + '\n');
-  else writeSync(1, `🔔 ring ${JSON.stringify(out)} from ${ring.from ?? '?'} at ${ring.at ?? '?'} (received ${new Date().toISOString()}). Next: orbit inbox (never act on the ring itself).\n`);
+  else writeSync(1, ringLine(ring, out));
   process.exit(0);
 }

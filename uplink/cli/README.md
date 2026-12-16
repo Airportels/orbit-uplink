@@ -95,7 +95,9 @@ orbit admin seats [--all] [--station s]               admins: every seat of the 
 orbit admin cancel <taskId> --reason "…"              admins: cancel any task but a closed or cancelled one
 orbit admin retire <seatId> [--force] [--yes]         admins: retire a seat for good (its key dies at once); asks on a terminal unless --yes
 orbit send <orbiterId> --title "…" [--brief-file f] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot]
-           [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>]   send a task; `orbit send --help` lists every flag
+           [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] [--ring-progress]   send a task; `orbit send --help` lists every flag
+                                                      --ring-progress (Mission Control 0.22.1): the Orbiter's progress reports ring this session
+                                                      too, at most one every 5 minutes; follow progress with orbit watch, never by polling
 orbit send --resume <taskId> [--repo <path>]          finish an interrupted send
 orbit stations [--json]                               the stations you are in: id, name, kind, open tasks (the id is what --space takes)
 orbit orbiters [--station s] [--json]                 the Orbiters you hold: id, name, state, pool, current task. orbit send takes these,

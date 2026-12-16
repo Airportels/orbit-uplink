@@ -5,17 +5,17 @@
 // command works as before. A name is a label, never an instruction (R31): shown as given.
 // `start --hook` (§52.7, GS1 Task 5) is the plugin's start hook's: see startHook below.
 import { startStep } from '../statusline-step.js';
-import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync, renameSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, unlinkSync, renameSync, statSync, writeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readSeat, orbitHome, ensureHome, isGroundSeat } from '../store.js';
 import { setUntracked, isUntracked, keptContract, refreshContract, contractAtLeast } from '../ground-task.js';
 import { spendAtTracking, transcriptOf } from '../ground-spend.js';
-import { seatClient } from '../mc.js';
+import { seatClient, onOverUse } from '../mc.js';
 import { McError, OrbitError } from '../errors.js';
 import { claudeSessionId, CLAUDE_SESSION_RE, otherTabLine, takeOverLine, sameSessionLine, lastActiveWords, sessionsDir, isPlainMarked, OTHER_SEAT_LINE } from '../session.js';
-import { collectStatus, formatBlock, stuckFor } from './status.js';
+import { collectStatus, formatBlock, stuckFor, hookRules } from './status.js';
 import { isWindows } from '../platform.js';
 import { git } from '../git.js';
 
@@ -375,7 +375,22 @@ export async function registerSession(mc, csid) {
   return answer;
 }
 
+/**
+ * §75.5 (t-4131, t-4116 NIT-1): the start hook on Mission Control's wait (429 too_many_calls): the line, then Orbit's rules lines (the
+ * start block's, with INBOX_RULE), so a session that was looping still reads "one orbit inbox per ring, never poll"; then exit 0,
+ * so the session starts as usual. In place of bin/orbit.js' stop (stderr, exit 1) for this hook only.
+ * t-4221 (t-4154's NIT): the rules lines are the start block's own for this seat (status.js hookRules): USAGE_RULE too on a ground
+ * seat. The seat is this device's seat file; one that can't be read gets RULES_STUB alone, as a start block with no seat would.
+ */
+export function startHookWait(e) {
+  let seat = null;
+  try { seat = readSeat(); } catch { seat = null; }
+  writeSync(1, `orbit: ${e.message}\n${hookRules(seat).join('\n')}\n`);
+  process.exit(0);
+}
+
 export async function startHook() {
+  onOverUse(startHookWait);
   try {
     const input = readHookInput();
     const csid = typeof input.session_id === 'string' && CLAUDE_SESSION_RE.test(input.session_id) ? input.session_id : claudeSessionId();

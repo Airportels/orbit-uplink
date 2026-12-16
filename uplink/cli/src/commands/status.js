@@ -29,7 +29,7 @@ export const GROUND_TASK_RULE = '- Every request is a ground task: open one with
  * §74.4.5 (Uplink 0.21.17): how a waiting session reads its inbox: it waits with `orbit watch`, reads the inbox once per ring
  * (`--no-runs` when it needs only its tasks: no Formation run FYI is read), and never on a timer.
  */
-export const INBOX_RULE = '- Wait with `orbit watch`, never a timer: read the inbox once per ring, with `orbit inbox --no-runs` when you need only your tasks (it reads no Formation run results).';
+export const INBOX_RULE = '- Wait with `orbit watch`, never a timer: read the inbox once per ring, with `orbit inbox --no-runs` when you need only your tasks (it reads no Formation run results). To follow a task\'s progress, send it with `--ring-progress` and watch; never poll.';
 export const RULES_STUB = [
   'Orbit rules (ground seat):',
   GROUND_TASK_RULE,
@@ -46,6 +46,13 @@ export const RULES_STUB = [
  * runs (`claude -p`, the desktop app), a session that has the desktop app's usage tool reports the plan's limits with `orbit usage`.
  */
 export const USAGE_RULE = "- Usage: if this session has the Claude app's usage tool, read the plan's limits now, and again before `orbit send` and `orbit pull`, then run `orbit usage --five-hour <the 5-hour figure, 0-1> --usage <the all-models weekly figure, 0-1>` (with `--five-hour-resets` and `--weekly-resets`, ISO times, when the tool gives them). Never guess a figure or reuse one across a reset; without the tool, send nothing.";
+
+/**
+ * The rules lines a hook's start block ends with, for this seat: RULES_STUB, then USAGE_RULE on a ground seat (§57.4). One list for
+ * the start block (formatBlock) and the start hook's wait block (session.js startHookWait, §75.5; t-4154's NIT), so the two never
+ * drift. `seat` is any object with a `kind` (a seat file, or status' seat summary); none: no USAGE_RULE. Pure.
+ */
+export const hookRules = (seat) => [...RULES_STUB, ...(isGroundSeat(seat) ? [USAGE_RULE] : [])];
 
 const PENDING_MINE = ['ready', 'claimed', 'working'];
 export const PENDING_REPORTS = Object.freeze(['delivered', 'blocked']);
@@ -212,8 +219,7 @@ export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
   }
   if (s.errors.length && (s.heartbeat || s.update.kind === 'stop')) lines.push(`Note: ${s.errors[0]}`);
   lines.push(...sessionLines); // §52.7: the start block's session line and what follows it
-  if (hook) lines.push(...RULES_STUB);
-  if (hook && isGroundSeat(s.seat)) lines.push(USAGE_RULE); // §57.4
+  if (hook) lines.push(...hookRules(s.seat)); // RULES_STUB, then §57.4's USAGE_RULE on a ground seat
   return lines.join('\n');
 }
 

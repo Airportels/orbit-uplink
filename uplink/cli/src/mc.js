@@ -34,6 +34,39 @@ export const MISROUTED = '{"status":"acknowledged"}';
 const MISROUTE_RETRIES = 5;
 const misrouteRetry = () => process.env.ORBIT_TEST_MISROUTE_RETRY === '1';
 
+/**
+ * §75.4, §75.5 (Mission Control 0.22.1, Uplink 0.21.18): Mission Control counts each caller's calls per hour, and at a hard level it
+ * answers a read call 429 `too_many_calls` (details { fn, count, level, scope: "fn" | "total", retryAt, retryAfterSec }, and a
+ * Retry-After header). Uplink says so in one line and stops: exit 1, never a retry. Any other 429 (too_many_waiting, wake_too_soon,
+ * tracker_too_soon) stays an McError as before, with the message as it came.
+ */
+export const OVERUSE_CODE = 'too_many_calls';
+export const isOverUse = (e) => e instanceof McError && e.status === 429 && e.code === OVERUSE_CODE;
+const whole = (v) => (typeof v === 'number' ? (Number.isSafeInteger(v) && v >= 0 ? v : null) : typeof v === 'string' && /^\d{1,9}$/.test(v.trim()) ? Number(v.trim()) : null);
+/**
+ * §75.5's line, from the refusal's details (the seconds from details.retryAfterSec, else the Retry-After header). "Or its person": a
+ * call made with the person's token counts against the person, across their devices and the Console. For scope "total" (the
+ * caller's every call this hour) details.fn is only the call that crossed the line, so the line reads "<count> calls this hour in
+ * all" and names no function. Without the prefix: the CLI prints it as `orbit: <line>`.
+ */
+export function overUseLine(details, retryAfter = null) {
+  const d = details && typeof details === 'object' ? details : {};
+  const n = whole(d.retryAfterSec) ?? whole(retryAfter);
+  const count = whole(d.count);
+  const level = whole(d.level);
+  const fn = typeof d.fn === 'string' && /^[A-Za-z][A-Za-z0-9]*$/.test(d.fn) ? d.fn : null;
+  const wait = n !== null ? `wait ${Math.max(1, n)} s` : 'wait until the hour ends';
+  const what = count === null ? 'too many calls this hour' : d.scope === 'total' || !fn ? `${count} calls this hour in all` : `${count} \`${fn}\` calls this hour`;
+  return `Mission Control asks this device (or its person) to ${wait}: ${what}${level !== null ? ` (the limit is ${level})` : ''}. Run one \`orbit inbox\` per ring; \`orbit watch\` wakes this session.`;
+}
+let overUseStop = null;
+/**
+ * What a `too_many_calls` refusal does in this process. bin/orbit.js sets it for every command: the line on stderr and exit 1, at
+ * the call, so no command's own catch (a section the inbox leaves out, a hook's fallback) can turn it into a partial answer or a
+ * retry. Without it (a module a test imports) the McError is thrown, its message the line.
+ */
+export function onOverUse(fn) { overUseStop = typeof fn === 'function' ? fn : null; }
+
 /** The resolver's 404 (§52.3 step 1: an identity that isn't the seat's, one body for unknown and foreign), not a task's 404. */
 export const UNKNOWN_IDENTITY = 'no such session identity on this seat';
 export const isUnknownIdentity = (e) => e instanceof McError && e.status === 404 && e.code === 'not_found' && typeof e.body?.error?.message === 'string' && e.body.error.message.startsWith(UNKNOWN_IDENTITY);
@@ -137,7 +170,12 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
   if (!res.ok) {
     const err = json?.error ?? {};
     const msg = err.message ?? (text ? text.slice(0, 200) : res.statusText);
-    throw new McError(res.status, err.code, `${fn}: ${msg}${err.code ? ` [${err.code}]` : ''} (HTTP ${res.status})`, json ?? text); // the code is in the message: hints and greps match it
+    const e = new McError(res.status, err.code, `${fn}: ${msg}${err.code ? ` [${err.code}]` : ''} (HTTP ${res.status})`, json ?? text); // the code is in the message: hints and greps match it
+    if (isOverUse(e)) { // §75.5: the one line, and a stop (never a retry)
+      e.message = overUseLine(e.details, res.headers.get('retry-after'));
+      if (overUseStop) overUseStop(e);
+    }
+    throw e;
   }
   // Firebase callables wrap in { result }; plain onRequest functions don't. Accept both.
   return json && typeof json === 'object' && 'result' in json && Object.keys(json).length === 1 ? json.result : json;

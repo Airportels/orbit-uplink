@@ -29,6 +29,9 @@ export class McError extends OrbitError {
     this.name = 'McError';
     this.status = status;
     this.body = body;
+    // §75.5 (Uplink 0.21.18): the refusal's `details` (an object, else null), beside `status`, so a caller reads them without the body
+    const d = body && typeof body === 'object' ? body.error?.details : undefined;
+    this.details = d && typeof d === 'object' && !Array.isArray(d) ? d : null;
   }
 }
 

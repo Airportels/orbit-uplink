@@ -6,6 +6,7 @@
 // §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook).
 // Node 22, ESM.
 import { homedir } from 'node:os';
+import { writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { UPLINK_VERSION, CONTRACT_VERSION, CLI_ROOT } from '../src/version.js';
 import { isWindows } from '../src/platform.js';
@@ -68,8 +69,9 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit admin cancel <taskId> --reason "..."           cancel any task but a closed or cancelled one (adminCancelTask); the reason is required
   orbit admin retire <seatId> [--force] [--yes]        retire a seat for good (retireSeat): its key dies at once; asks on a terminal unless --yes; --force cancels its claimed/working tasks
   orbit send <orbiterId> --title "..." [--brief-file f] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot])
-             [--space <id>]                            build in.bundle, create the task, upload, confirm (the orbiter is rung);
-                                                       --space <id>: the station (a space) the task lives in (orbit send --help)
+             [--space <id>] [--ring-progress]          build in.bundle, create the task, upload, confirm (the orbiter is rung);
+                                                       --space <id>: the station (a space) the task lives in (orbit send --help);
+                                                       --ring-progress: its progress reports ring this session too (watch, never poll)
   orbit stations [--json]                              the stations (spaces) you are in: id, name, kind, open tasks
   orbit orbiters [--station s] [--json]                the Orbiters you hold: id, name, state, pool, current task; orbit send takes these
                                                        (and your station's own Orbiter, or the web default)
@@ -163,6 +165,9 @@ async function main(argv) {
     return 2;
   }
   const mod = await load();
+  // §75.5 (Uplink 0.21.18): Mission Control's 429 too_many_calls stops the command where the call was made: one line, exit 1, no retry
+  const { onOverUse } = await import('../src/mc.js');
+  onOverUse((e) => { writeSync(2, `orbit: ${e.message}\n`); process.exit(1); });
   const code = await mod.run(rest);
   return typeof code === 'number' ? code : 0;
 }

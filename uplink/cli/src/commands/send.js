@@ -71,7 +71,7 @@ import { completeSeat } from './seat.js';
 import { atLeast } from './inbox.js';
 import { ownName } from '../session.js';
 
-const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
+const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] [--ring-progress] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
 const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--result here|desk] [--check] [--json]';
 export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject <name> | --repo <path> --project <name>) [options]
        orbit send --resume <taskId> [--repo <path>]
@@ -106,6 +106,9 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --check               with --formation (Mission Control 0.21.15, signed in): print the ready check (who is on the team, where
                         it works, the PR, where the result lands, what blocks or waits) and send nothing; exit 0 when ready.
                         Every Formation send runs the same check first: a block stops it before anything is sent
+  --ring-progress       ring this session on the Orbiter's progress reports too, not only on its final or blocked one
+                        (Mission Control 0.22.1; at most one progress ring every 5 minutes). To follow progress, send with it
+                        and arm orbit watch; never poll orbit inbox. Not with --formation or --resume
   --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run)
 
   The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
@@ -166,6 +169,7 @@ function print(result, args) {
     console.log(`line: ${result.line}`);
   }
   for (const l of stackLines(result.task, result.waitsOn)) console.log(l);
+  if (result.ringProgress) console.log(RING_PROGRESS_LINE); // §75.6
   console.log(`taskId: ${result.taskId}`);
   console.log(`workBranch: ${result.workBranch}`);
   if (result.ring) console.log(result.ring.ok ? `ring: ok (${result.ring.target}${result.ring.mode ? `, ${result.ring.mode}` : ''})` : `ring: failed (${result.ring.error}); the orbiter will see the task on its next poll`);
@@ -642,7 +646,7 @@ function readyRefusal(ready, { name, repo }) {
 }
 
 // ── §60.8: orbit send <orbiter> --to-repo ──
-const TO_REPO_USAGE = 'orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--json]';
+const TO_REPO_USAGE = 'orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--ring-progress] [--json]';
 /** --to-repo's value: true (no name) → null; Owner/name, https://github.com/Owner/name or git@github.com:Owner/name(.git) → "Owner/name". */
 export function toRepoOf(v) {
   if (v === true) return null;
@@ -714,19 +718,20 @@ async function sendToRepo({ args, space, say }) {
   assertPushedClone(process.cwd(), input.repo);
   const seat = await completeSeat(requireSeat());
   const mc = seatClient(seat);
+  const progress = await ringProgressPart(mc, args); // §75.6: before the send
   let created;
   try {
     created = await mc.call('createTask', {
       stationId: seat.stationId, kind: 'norepo', title: input.title, brief: input.brief, assignedSeatId: input.orbiterId,
       repo: input.repo, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }),
-      ...(space !== undefined && { spaceId: space }),
+      ...(space !== undefined && { spaceId: space }), ...progress,
       reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
     });
   } catch (e) { throw toRepoRefusal(e, { orbiterId: input.orbiterId, space, after: input.after, line: input.line }); }
   if (!created?.taskId) throw new OrbitError('createTask returned no task', { code: 'bad_answer' });
   const target = created.target?.target === 'repo' && typeof created.repo === 'string' ? created.repo : null;
   if (!target) throw new OrbitError(`Mission Control created ${created.taskId} without saying it goes to a repo: it speaks a contract below 0.21.7`, { code: 'mc_too_old', hint: `cancel ${created.taskId} (orbit cancel ${created.taskId}) and send with --subject or --repo --project meanwhile` });
-  const out = { taskId: created.taskId, orbiterId: input.orbiterId, title: input.title, stationId: seat.stationId, spaceId: space ?? null, state: created.state ?? 'ready', target: created.target, repo: target, repoBranch: created.repoBranch ?? null, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }), ring: created.ring ?? null };
+  const out = { ...(progress.ringProgress && { ringProgress: true }), taskId: created.taskId, orbiterId: input.orbiterId, title: input.title, stationId: seat.stationId, spaceId: space ?? null, state: created.state ?? 'ready', target: created.target, repo: target, repoBranch: created.repoBranch ?? null, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }), ring: created.ring ?? null };
   if (args.json) { console.log(JSON.stringify(out)); return 0; }
   say(`task ${out.taskId} sent to ${out.orbiterId}: "${out.title}"`);
   if (space !== undefined) say(`station (space): ${space}`);
@@ -734,6 +739,7 @@ async function sendToRepo({ args, space, say }) {
   if (input.line !== undefined) say(`starts from ${target}'s ${input.line}`);
   if (out.state === 'waiting' && input.after) say(`waiting on ${input.after}; it starts from that task's branch when it delivers`);
   else if (input.after) say(`stacked after ${input.after}: the Orbiter starts from its branch`);
+  if (out.ringProgress) say(RING_PROGRESS_LINE); // §75.6
   say(`taskId: ${out.taskId}`);
   say(`state: ${out.state}`);
   if (out.ring) say(out.ring.ok ? `ring: ok (${out.ring.target}${out.ring.mode ? `, ${out.ring.mode}` : ''})` : `ring: failed (${out.ring.error}); the orbiter will see the task on its next poll`);
@@ -741,13 +747,37 @@ async function sendToRepo({ args, space, say }) {
   return 0;
 }
 
+// ── §75.6 (Mission Control 0.22.1, Uplink 0.21.18): --ring-progress ──
+// createTask takes `ringProgress: true`: the Orbiter's progress reports ring this session too (at most one every 5 minutes; the final
+// and blocked ones always ring). Mission Control below 0.22.1 doesn't know the field (0.22.0's createTask ignores it, so no progress
+// ring would ever come), so the flag reads whoami's contract first (only when given: a send without it asks nothing more) and stops
+// before anything is built or sent, exit 2, in RING_PROGRESS_WORDS.
+export const RING_PROGRESS_MIN_CONTRACT = '0.22.1';
+export const RING_PROGRESS_WORDS = (contract) => `--ring-progress needs Mission Control ${RING_PROGRESS_MIN_CONTRACT} or later (this station runs ${contract ?? 'one that names no contract'}): send without it, and arm orbit watch for the final or blocked report`;
+export const RING_PROGRESS_LINE = 'progress: its progress reports ring this session too (at most one every 5 minutes); arm orbit watch, never poll orbit inbox';
+/** createTask's ringProgress part for `args` → {} without the flag, { ringProgress: true } with it; refused below 0.22.1. */
+export async function ringProgressPart(mc, args) {
+  if (args['ring-progress'] !== true) return {};
+  let w;
+  try {
+    w = await mc.call('whoami', {});
+  } catch (e) { // t-4131 (t-4116 NIT-2): an unread version isn't an older one: the failed call's own exit, and nothing sent
+    e.message = `--ring-progress: Mission Control's version couldn't be read, so nothing was sent (${e.message})`;
+    throw e;
+  }
+  const contract = typeof w?.contract === 'string' ? w.contract : null;
+  if (!atLeast(contract, RING_PROGRESS_MIN_CONTRACT)) throw new OrbitError(RING_PROGRESS_WORDS(contract), { code: 'mc_too_old', exitCode: 2 });
+  return { ringProgress: true };
+}
+
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help', 'check'], aliases: { h: 'help' } });
+  const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help', 'check', 'ring-progress'], aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
   const say = (m) => { if (!args.json) console.log(m); };
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
   if (args.space !== undefined && args.resume) throw new OrbitError('--space is for a new send: a resumed task keeps the station it was sent to', { exitCode: 2 });
   const space = args.space !== undefined ? String(args.space).trim() : undefined;
+  if (args['ring-progress'] === true && (args.formation !== undefined || args.resume !== undefined)) throw new OrbitError(`--ring-progress is for a new send to an Orbiter: ${args.formation !== undefined ? 'a Formation run\'s gates and questions come to your inbox, and its result rings this session when it lands here' : 'a resumed task keeps what it was sent with'}\nusage: ${USAGE}`, { exitCode: 2 }); // §75.6
   if (args['to-repo'] !== undefined) return sendToRepo({ args, space, say }); // §60.8: its usage and clone checks come before any call
   if (args.formation !== undefined) return sendFormation({ args, space, say }); // §56.9: its usage checks come before the seat's first call
   if (args.result !== undefined || args.check) throw new OrbitError(`--${args.check ? 'check' : 'result'} goes with --formation: it is about a Formation run\nusage: ${FORMATION_USAGE}`, { exitCode: 2 }); // §73.2, §73.5
@@ -773,6 +803,7 @@ export async function run(argv) {
   if (hasRepo && args.mode && args.mode !== true && !['full', 'snapshot'].includes(String(args.mode))) throw new OrbitError('--mode must be full or snapshot', { exitCode: 2 });
   if (hasRepo && args.line && args.line !== true) lineFor(String(args.line)); // an empty --line is the default line, as ownRepoRefs reads it
   const stack = stacking(args, hasSubject);
+  const progress = await ringProgressPart(mc, args); // §75.6: after the usage checks, before the pick and the bundle
 
   const stationId = seat.stationId;
   let spec, body, root = null, refs = null;
@@ -811,6 +842,7 @@ export async function run(argv) {
         ...body,
         ...stack,
         ...(space !== undefined && { spaceId: space }), // §32.1 line 9: createTask takes it (§25.3)
+        ...progress, // §75.6
         assignedSeatId: orbiterId,
         reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
       });
@@ -827,7 +859,7 @@ export async function run(argv) {
       e.hint = `${e.hint ? `${e.hint}. ` : ''}Task ${taskId} is still "sending": run orbit send --resume ${taskId}${root ? ` --repo ${root}` : ''} to upload again`;
       throw e;
     }
-    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), task: conf.task };
+    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), ...(progress.ringProgress && { ringProgress: true }), task: conf.task };
     print(result, args);
     return 0;
   } finally {
