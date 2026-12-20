@@ -8,6 +8,8 @@
 // Formation only (the Console's Runs tab). orbit run is getRun (0.20.0): below 0.21.15 it prints the run without 73.6's new fields
 // (settings, branches, landing, the steps' commits); a run the caller can't open is the one 404 body, in words (exit 1).
 // A run another identity of this device sent is marked [<session>] (§52.7's marks): MyRunRow.session for a run of this seat's.
+// §83.7 (Uplink 0.22.0, Mission Control 0.24.0): a parked run (state `parked`, `parked: { cardId, variable, equals, since }`) says where
+// it waits, in both: `parked at 'Wait until deploying is Off' since 14:02` (the date too when it parked on another day).
 import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
@@ -26,7 +28,7 @@ export const RUNS_WORDS = Object.freeze({
 });
 const RUNS_USAGE = 'usage: orbit runs [--done | --all] [--limit N] [--station s] [--json]';
 const RUN_USAGE = 'usage: orbit run <runId> [--station s] [--json]';
-const STATE_WORDS = { intake: 'Intake', running: 'Running', awaiting_approval: 'Waiting at a gate', escalated: 'Escalated', wrapping_up: 'Wrapping up', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+const STATE_WORDS = { intake: 'Intake', parked: 'Parked', running: 'Running', awaiting_approval: 'Waiting at a gate', escalated: 'Escalated', wrapping_up: 'Wrapping up', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 const METHOD_WORDS = { merge: 'merge commit', squash: 'squash', rebase: 'rebase', auto: 'merge, squash or rebase, as the repo allows' };
 const LANDING_WORDS = { merged: 'merged', pushed_main: 'pushed to the default branch', not_merged: 'not merged' };
 
@@ -64,8 +66,23 @@ function roundWords(run) {
   const row = (run.rounds ?? []).find((r) => (r.from === id || r.to === id) && r.used > 0);
   return row ? ` (round ${row.used + 1} of ${row.max + 1})` : '';
 }
-/** A run's state and where it is: "Running: Review (round 2 of 3), Lapras". */
+/** §83.2: a Wait until card's title as a run's log and its page say it: `Wait until deploying is Off`. Pure. */
+export const waitTitle = (variable, equals) => `Wait until ${variable} is ${equals ? 'On' : 'Off'}`;
+/** HH:MM for a time today, else MM-DD HH:MM (this computer's time). */
+function sinceWords(iso, now = new Date()) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '?';
+  return d.toDateString() === now.toDateString() ? hhmm(iso) : whenWords(iso);
+}
+/** §83.7: a parked run's words, `parked at 'Wait until deploying is Off' since 14:02`; `Parked` when the row has no `parked`. Pure. */
+export function parkedWords(run, now = new Date()) {
+  const p = run?.parked;
+  if (!p || typeof p !== 'object' || typeof p.variable !== 'string') return STATE_WORDS.parked;
+  return `parked at '${waitTitle(p.variable, p.equals === true)}' since ${sinceWords(p.since, now)}`;
+}
+/** A run's state and where it is: "Running: Review (round 2 of 3), Lapras"; a parked run's card (§83.7). */
 export function stateWords(run) {
+  if (run.state === 'parked') return parkedWords(run);
   const s = STATE_WORDS[run.state] ?? run.state;
   if (['running', 'awaiting_approval', 'escalated'].includes(run.state) && run.stepTitle) return `${s}: ${run.stepTitle}${run.state === 'running' ? roundWords(run) : ''}${run.seatName ? `, ${run.seatName}` : ''}`;
   return s;
@@ -150,6 +167,7 @@ export function runDetailLines(d, { sent = null, seat = null } = {}) {
   }
   if (run.resultBranch) where.push(`result branch ${run.resultBranch}`);
   lines.push(where.join(' · '));
+  if (run.state === 'parked' && typeof run.parked?.variable === 'string') lines.push(`parked: it goes on by itself when ${run.parked.variable} is ${run.parked.equals === true ? 'On' : 'Off'} (orbit formation var get ${run.formationId ?? d.formation?.id ?? '<formation>'})`);
   const sw = settingsWords(run.settings);
   if (sw) lines.push(`settings: ${sw}`);
   const steps = Array.isArray(d.steps) ? d.steps : [];

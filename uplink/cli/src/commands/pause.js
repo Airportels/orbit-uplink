@@ -69,8 +69,9 @@ const HINTS = { not_registered: 'run: orbit login', not_in_station: 'run: orbit 
 
 const usage = (verb, msg) => new OrbitError(`${msg}\nusage: ${verb === 'pause' ? PAUSE_USAGE : UNPAUSE_USAGE}`, { code: 'usage', exitCode: 2 });
 
-/** The press, with `from`: once, and again as mc.js retries a session Mission Control doesn't know (the resolver's 404). */
-async function press(mc, fn, body) {
+/** The press, with `from`: once, and again as mc.js retries a session Mission Control doesn't know (the resolver's 404). orbit formation
+ *  var set (§83.8) sends its `from` through it too. */
+export async function press(mc, fn, body) {
   const s = body.from.session;
   const send = (session) => mc.call(fn, { ...body, from: { ...body.from, session } });
   try {

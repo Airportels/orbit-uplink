@@ -3,7 +3,8 @@
 // §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
 // orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer;
 // §57.4 (v0.19.0): orbit statusline and orbit usage, this device's Claude usage; §56.9 (v0.20.0's Mission Control): orbit send --formation;
-// §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook; §82.7 (0.21.22): orbit pause and orbit unpause).
+// §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook; §82.7 (0.21.22): orbit pause and orbit unpause;
+// §83.8 (0.22.0): orbit formation var get and set, and parked runs in orbit runs and orbit run).
 // Node 22, ESM.
 import { homedir } from 'node:os';
 import { writeSync } from 'node:fs';
@@ -43,6 +44,7 @@ const COMMANDS = {
   run: () => import('../src/commands/runs.js').then((m) => ({ run: m.runRun })), // §73.6 (0.21.15)
   pause: () => import('../src/commands/pause.js'), // §82.7 (0.21.22)
   unpause: () => import('../src/commands/pause.js').then((m) => ({ run: m.runUnpause })), // §82.7 (0.21.22)
+  formation: () => import('../src/commands/formation.js'), // §83.8 (0.22.0)
   hook: () => import('../src/commands/hook.js'), // §70.3: the plugin's three hooks (not in the help)
 };
 
@@ -83,6 +85,12 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit pause <orbiterId> [--note "…"] [--json]        §82 (Mission Control 0.23.7): the Orbiter finishes its task, then takes nothing new
                                                        until it is unpaused; prints its state (pausing after t-…, or paused). --note: why
   orbit unpause <orbiterId> [--json]                   it takes work again. orbit orbiters shows paused or pausing in a row's state
+  orbit formation var get <formation> [--station s] [--json]
+                                                       §83 (Mission Control 0.24.0): a Formation's variables (by its id or name): each On or
+                                                       Off, who set it, from where and when, its note, its time limit, the runs parked on it
+  orbit formation var set <formation> <name> on|off [--note "…"] [--json]
+                                                       flip one, naming this device's ground seat; prints e.g. deploying: On → Off · released 3 runs.
+                                                       A run parked at a Wait until card goes on by itself when its variable allows it
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
   orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>] [--result here|desk] [--check]
                                                        send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):
@@ -93,7 +101,8 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        From Mission Control 0.21.15 a ready check runs first (--check: only it);
                                                        --result here|desk: where this run's result lands
   orbit runs [--done | --all] [--limit N] [--json]     the Formation runs I sent (§73.6, Mission Control 0.21.15): id, state, the current
-                                                       step and its Orbiter, title, Formation, when it started; open ones unless --done/--all
+                                                       step and its Orbiter, title, Formation, when it started; open ones unless --done/--all.
+                                                       A parked run (§83) says where: parked at 'Wait until deploying is Off' since 14:02
   orbit run <runId> [--json]                           one run: where it works, its settings, its steps, its result and landing
   orbit inbox [--json] [--all] [--fyi] [--no-runs]     my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
