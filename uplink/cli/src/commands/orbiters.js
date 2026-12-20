@@ -10,12 +10,15 @@
 // --all together or neither, --include-spares without --all, more than one id) exit 2 with the usage line before any call. Every
 // 200 exits 0: one line per row of `results` in the Console's words (§54.4), and with --all the summary from `counts`; --json prints
 // Mission Control's answer as it came.
+// §82.7 (Uplink 0.21.22): a paused row's state (table and --json) is `paused`, or `pausing` while it still finishes its task, from
+// OrbiterRow.pause (82.6; pause.js pauseState); any other row's is liveState's.
 import { parseArgs } from '../args.js';
 import { requirePerson, readSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
 import { stationFor } from './seat.js';
+import { pauseState } from './pause.js';
 
 const USAGE = 'orbit orbiters [--station s] [--json]';
 const UPDATE_USAGE = 'orbit orbiters update <id> [--station s] [--json]\n       orbit orbiters update --all [--include-spares] [--station s] [--json]';
@@ -84,12 +87,12 @@ export function liveState(row) {
   return s === 'offline' ? 'offline' : 'idle';
 }
 
-/** An OrbiterRow as `--json` prints it: the state people read (liveState), pool by name (or null), current as { taskId, state } (or
- *  null). Pure. */
+/** An OrbiterRow as `--json` prints it: the state people read (`paused` or `pausing` for a paused row, §82.7; else liveState), pool
+ *  by name (or null), current as { taskId, state } (or null). Pure. */
 export function orbiterOut(r) {
   const pool = typeof r?.pool === 'string' ? r.pool : typeof r?.pool?.name === 'string' ? r.pool.name : null;
   const current = r?.current && typeof r.current === 'object' ? { taskId: r.current.taskId ?? null, state: r.current.state ?? null } : null;
-  return { id: r?.id, name: typeof r?.name === 'string' && r.name ? r.name : null, state: liveState(r), pool, current };
+  return { id: r?.id, name: typeof r?.name === 'string' && r.name ? r.name : null, state: pauseState(r) ?? liveState(r), pool, current };
 }
 
 /** The table: id, name (- when unset), state, pool (- when none), task (`t-0140 working`, or -). Never a task title. Pure. */

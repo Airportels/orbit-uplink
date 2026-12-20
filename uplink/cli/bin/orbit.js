@@ -3,7 +3,7 @@
 // §35.2 and §36.4 (v0.13.0): generated slot ids, sign-in from any invited account, orbit setup, --version --check-deps; §41 (v0.13.5):
 // orbit orbiters, the status line, the send check; §52.7 (v0.15.0): orbit session, and conflict 2's flags on close, pull and answer;
 // §57.4 (v0.19.0): orbit statusline and orbit usage, this device's Claude usage; §56.9 (v0.20.0's Mission Control): orbit send --formation;
-// §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook).
+// §69.4 and §70.3 (0.21.13): spend on those posts, orbit task and the plugin's orbit hook; §82.7 (0.21.22): orbit pause and orbit unpause).
 // Node 22, ESM.
 import { homedir } from 'node:os';
 import { writeSync } from 'node:fs';
@@ -41,6 +41,8 @@ const COMMANDS = {
   task: () => import('../src/commands/task.js'), // §70.3 (0.21.13)
   runs: () => import('../src/commands/runs.js').then((m) => ({ run: m.runRuns })), // §73.6 (0.21.15)
   run: () => import('../src/commands/runs.js').then((m) => ({ run: m.runRun })), // §73.6 (0.21.15)
+  pause: () => import('../src/commands/pause.js'), // §82.7 (0.21.22)
+  unpause: () => import('../src/commands/pause.js').then((m) => ({ run: m.runUnpause })), // §82.7 (0.21.22)
   hook: () => import('../src/commands/hook.js'), // §70.3: the plugin's three hooks (not in the help)
 };
 
@@ -78,6 +80,9 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit orbiters update <id> [--station s] [--json]   §54.6: ask Mission Control to update that Orbiter's Uplink (one you may update)
   orbit orbiters update --all [--include-spares] [--station s] [--json]
                                                        every Orbiter of the station (the owner); spares only with --include-spares
+  orbit pause <orbiterId> [--note "…"] [--json]        §82 (Mission Control 0.23.7): the Orbiter finishes its task, then takes nothing new
+                                                       until it is unpaused; prints its state (pausing after t-…, or paused). --note: why
+  orbit unpause <orbiterId> [--json]                   it takes work again. orbit orbiters shows paused or pausing in a row's state
   orbit send --resume <taskId> [--repo <path>]         finish an interrupted send (rebuild, re-mint the upload, upload, confirm)
   orbit send --formation <name> [--repo owner/name] --title "..." [--brief-file f] [--space <id>] [--result here|desk] [--check]
                                                        send work to a Formation, a team of Orbiters (§56, Mission Control 0.20.0):

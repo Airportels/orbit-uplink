@@ -105,6 +105,9 @@ orbit orbiters [--station s] [--json]                 the Orbiters you hold: id,
 orbit orbiters update <id> [--station s] [--json]     ask Mission Control to update that Orbiter's Uplink (one you may update)
 orbit orbiters update --all [--include-spares] [--station s] [--json]
                                                       every Orbiter of the station (the owner); spares only with --include-spares
+orbit pause <orbiterId> [--note "…"] [--json]         pause an Orbiter (Mission Control 0.23.7): it finishes the task on hand, then
+                                                      takes nothing new until unpaused; prints `pausing after t-…` or `paused`
+orbit unpause <orbiterId> [--json]                    unpause it: it takes work again. orbit orbiters shows paused or pausing
 orbit inbox [--json] [--all] [--fyi] [--no-runs]      your open items first (most urgent first), then your tasks, newest first
                                                       --no-runs: no Formation run results or landings (a cheaper read when you need only
                                                       your tasks); read it once per ring, never on a timer
