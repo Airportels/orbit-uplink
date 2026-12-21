@@ -10,6 +10,9 @@
 // A run another identity of this device sent is marked [<session>] (§52.7's marks): MyRunRow.session for a run of this seat's.
 // §83.7 (Uplink 0.22.0, Mission Control 0.24.0): a parked run (state `parked`, `parked: { cardId, variable, equals, since }`) says where
 // it waits, in both: `parked at 'Wait until deploying is Off' since 14:02` (the date too when it parked on another day).
+// §84.4 (Uplink 0.22.1, Mission Control 0.24.1): orbit run shows which rule chose the way at a Condition decided by variables, from
+// RunDetail.waits' { k: 'decided', cardId, title, outcome, rule, at }: `decided at 'Deploy result': rolled_back is On → Rolled back`,
+// or `… no rule matched → Otherwise`. Below 0.24.1 there is no such line in waits, so none shows.
 import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
@@ -79,6 +82,22 @@ export function parkedWords(run, now = new Date()) {
   const p = run?.parked;
   if (!p || typeof p !== 'object' || typeof p.variable !== 'string') return STATE_WORDS.parked;
   return `parked at '${waitTitle(p.variable, p.equals === true)}' since ${sinceWords(p.since, now)}`;
+}
+/**
+ * A name as the terminal shows it (t-6583, NIT-1): a control, format or line/paragraph separator character (a newline, an escape
+ * sequence's ESC, a bidi override) written out as `\n`, `\r`, `\t` or `\uXXXX`, as Mission Control's `label` writes it, so a name
+ * never moves the cursor or colours the terminal. Pure.
+ */
+export const shown = (s) => String(s ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => {
+  const cp = c.codePointAt(0);
+  return cp === 10 ? '\\n' : cp === 13 ? '\\r' : cp === 9 ? '\\t' : `\\u${cp.toString(16).padStart(4, '0')}`;
+});
+/** §84.4: a `decided` line of RunDetail.waits in words, `decided at 'Deploy result': rolled_back is On → Rolled back`, or `… no rule
+ *  matched → Otherwise` (rule null); null for any other line. Pure. */
+export function decidedWords(w) {
+  if (!w || typeof w !== 'object' || w.k !== 'decided') return null;
+  const why = w.rule && typeof w.rule === 'object' && typeof w.rule.variable === 'string' ? `${shown(w.rule.variable)} is ${w.rule.equals === true ? 'On' : 'Off'}` : 'no rule matched';
+  return `decided at '${shown(w.title ?? w.cardId ?? '?')}': ${why} → ${shown(w.outcome ?? (w.rule ? '?' : 'Otherwise'))}`; // t-6583 (NIT-1): each name shown
 }
 /** A run's state and where it is: "Running: Review (round 2 of 3), Lapras"; a parked run's card (§83.7). */
 export function stateWords(run) {
@@ -168,6 +187,7 @@ export function runDetailLines(d, { sent = null, seat = null } = {}) {
   if (run.resultBranch) where.push(`result branch ${run.resultBranch}`);
   lines.push(where.join(' · '));
   if (run.state === 'parked' && typeof run.parked?.variable === 'string') lines.push(`parked: it goes on by itself when ${run.parked.variable} is ${run.parked.equals === true ? 'On' : 'Off'} (orbit formation var get ${run.formationId ?? d.formation?.id ?? '<formation>'})`);
+  for (const w of Array.isArray(d.waits) ? d.waits : []) { const l = decidedWords(w); if (l) lines.push(l); } // §84.4 (0.24.1)
   const sw = settingsWords(run.settings);
   if (sw) lines.push(`settings: ${sw}`);
   const steps = Array.isArray(d.steps) ? d.steps : [];

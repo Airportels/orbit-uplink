@@ -9,6 +9,9 @@
 // in words, 83.5's codes each its own. Below Mission Control 0.24.0 (the calls are the platform's 404 page, or a FormationDetail with
 // no `variables`) both print exactly `Formation variables need Mission Control 0.24.0.` The usage is checked before anything is read
 // or sent (exit 2): the formation, the name, on or off, and --note (set only, at most 200 characters, 83.5).
+// Uplink 0.22.1 (§84.4, 83.13 item 5): `set` reaches a named setter who can't open the Formation. When getFormation answers 404 and
+// the Formation was named by an id (no Formation the person may open has that name or id), set calls setFormationVariable by that id
+// and Mission Control decides; a name it can't find says to name it by its id.
 import { parseArgs } from '../args.js';
 import { requirePerson, readSeat, isGroundSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
@@ -104,7 +107,7 @@ export function refusalWords(code, { name, fname, ref, stationId, field, seatId,
   switch (code) {
     case 'not_found':
       return formation // t-6543 (NIT-3): the Formation's own 404 (83.5: `no Formation … in station …`) is told from the variable's
-        ? [`there's no Formation ${ref} you may open in station ${stationId}`, 'name it by its id or its name, as the Console shows it']
+        ? [`there's no Formation ${ref} you may open in station ${stationId}`, SETTER_HINT] // t-6583 (SHOULD-1): set is the only caller: 83.13 item 5's words
         : [`there's no variable ${name} in ${fname}`, `orbit formation var get ${ref} lists its variables`];
     case 'formation_archived': return [`${fname} is archived: its variables can't be set`];
     case 'not_allowed': return [`you may not set ${name} in ${fname}: only the Formation's managers and the people the variable names as its setters may`, 'ask a manager of the Formation to name you as a setter'];
@@ -117,8 +120,14 @@ export function refusalWords(code, { name, fname, ref, stationId, field, seatId,
 }
 const HINTS = { not_registered: 'run: orbit login', not_in_station: 'run: orbit login' };
 
-/** The Formation `ref` names (an id, or a name in any case) → FormationDetail with `variables`; else the words. */
-async function formationDetail(mc, stationId, ref) {
+const ID_SHAPE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/**
+ * The Formation `ref` names (an id, or a name in any case) → FormationDetail with `variables`; else the words. With `setter` (set,
+ * 83.13 item 5): a ref of an id's shape that no Formation the person may open is named by, and that getFormation answers 404 → null,
+ * so set calls setFormationVariable by that id and Mission Control decides (a named setter may set a variable of a Formation they
+ * can't open, 83.12 item 6); a name not found says to name it by its id.
+ */
+async function formationDetail(mc, stationId, ref, { setter = false } = {}) {
   let list;
   try {
     list = await mc.call('listFormations', { stationId });
@@ -138,19 +147,25 @@ async function formationDetail(mc, stationId, ref) {
     const archived = await mc.call('listFormations', { stationId, archived: true }).catch(() => null);
     hit = find(Array.isArray(archived) ? archived : []);
   }
-  const gone = () => new OrbitError(`there's no Formation ${ref} you may open in station ${stationId} [not_found]`, { code: 'not_found', exitCode: 1, hint: 'name it by its id or its name, as the Console shows it' });
-  if (!hit && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(ref)) throw gone(); // no such name, and not an id's shape: nothing to ask for
+  const gone = () => new OrbitError(`there's no Formation ${ref} you may open in station ${stationId} [not_found]`, { code: 'not_found', exitCode: 1, hint: setter ? SETTER_HINT : 'name it by its id or its name, as the Console shows it' });
+  if (!hit && !ID_SHAPE.test(ref)) throw gone(); // no such name, and not an id's shape: nothing to ask for
   let detail;
   try {
     detail = await mc.call('getFormation', { stationId, formationId: hit?.id ?? ref });
   } catch (e) {
     if (noFunction(e)) throw needs();
-    if (e instanceof McError && e.code === 'not_found') throw gone();
+    if (e instanceof McError && e.code === 'not_found') {
+      if (setter && !hit) return null; // 83.13 item 5: set by this id, and let Mission Control decide
+      throw gone();
+    }
     throw e;
   }
   if (!detail || typeof detail !== 'object' || !Array.isArray(detail.variables)) throw needs(); // 83.7: absent below 0.24.0
   return detail;
 }
+
+/** 83.13 item 5: set's hint for a Formation it can't find by name. */
+export const SETTER_HINT = 'name it by its id: a setter the Formation names may set its variable by its id without being able to open it';
 
 async function runGet(args) {
   if (args._.length !== 1 || !args._[0]) throw usage('orbit formation var get takes one Formation, by its id or its name', GET_USAGE);
@@ -190,10 +205,10 @@ async function runSet(args) {
   if (!isGroundSeat(seat) || !seat.seatId || !seat.stationId) throw new OrbitError('orbit formation var set names this device\'s ground seat, and this device has none', { code: 'no_ground_seat', hint: 'run: orbit seat add --ground (or orbit setup)' });
   const stationId = seat.stationId;
   const mc = personClient(await getIdToken());
-  const detail = await formationDetail(mc, stationId, ref);
-  const formationId = detail.formation?.id ?? ref;
-  const fname = detail.formation?.name ?? ref;
-  const before = detail.variables.find((v) => v?.name === name);
+  const detail = await formationDetail(mc, stationId, ref, { setter: true }); // null: by the id given (83.13 item 5)
+  const formationId = detail?.formation?.id ?? ref;
+  const fname = detail?.formation?.name ?? ref;
+  const before = detail?.variables.find((v) => v?.name === name);
   const from = { seatId: seat.seatId, session: sessionIn() }; // §83.5 as 82.2: this ground seat, and this session as orbit send sends it
   const body = { stationId, formationId, name, value, ...(note !== undefined && { note: String(note) }), from };
   let res;
