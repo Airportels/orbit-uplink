@@ -147,7 +147,7 @@ export function startFailedOf(sid, nowMs = Date.now()) {
 export function clearStartFailed(sid) {
   try {
     const v = readJsonSoft(groundPaths.startFailed());
-    if (!v || !(sid in v)) return;
+    if (!v || typeof sid !== 'string' || !Object.hasOwn(v, sid)) return; // t-7462: its own key only
     delete v[sid];
     writeJsonAtomic(groundPaths.startFailed(), v);
   } catch { /* best effort */ }
@@ -157,7 +157,7 @@ export function clearStartFailed(sid) {
 /** Is session `sid` untracked (orbit session untrack)? An unreadable record reads as tracked. */
 export function isUntracked(sid) {
   const v = readJsonSoft(groundPaths.untracked());
-  return Boolean(isSessionId(sid) && v && v[sid]);
+  return Boolean(isSessionId(sid) && v && Object.hasOwn(v, sid) && v[sid]); // t-7462: its own key only (a session id may be `constructor`)
 }
 /** Record orbit session untrack (`off` true) or track (false) for session `sid`. Never throws. */
 export function setUntracked(sid, off) {

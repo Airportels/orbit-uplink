@@ -13,6 +13,8 @@
 // §84.4 (Uplink 0.22.1, Mission Control 0.24.1): orbit run shows which rule chose the way at a Condition decided by variables, from
 // RunDetail.waits' { k: 'decided', cardId, title, outcome, rule, at }: `decided at 'Deploy result': rolled_back is On → Rolled back`,
 // or `… no rule matched → Otherwise`. Below 0.24.1 there is no such line in waits, so none shows.
+// §88.8 (Uplink 0.22.2, Mission Control 0.24.5): the parked line, the decided line and the run's parked line say a check in 88.2's
+// words through one function, checkWords (`max_deploys ≥ 2`, `channel is "canary"`); a Boolean's as before.
 import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
@@ -71,6 +73,34 @@ function roundWords(run) {
 }
 /** §83.2: a Wait until card's title as a run's log and its page say it: `Wait until deploying is Off`. Pure. */
 export const waitTitle = (variable, equals) => `Wait until ${variable} is ${equals ? 'On' : 'Off'}`;
+/** §88.2: a Number check's operators as 88.2 writes them. */
+export const OP_SIGNS = Object.freeze({ eq: '=', ne: '≠', lt: '<', le: '≤', gt: '>', ge: '≥' });
+/** §88.2: a String as a check, a row and a set line print it: JSON text, with any format character (U+200B to U+200D, U+2060…) as
+ *  `\uXXXX` (shown). Pure. */
+export const quoted = (s) => shown(JSON.stringify(String(s)));
+/**
+ * §88.2's checkWords (Uplink 0.22.2): a check's words, the one function the parked line, the decided line and the run's lines use:
+ * `deploying is On`, `max_deploys ≥ 2`, `channel is "canary"`, `channel is not "canary"`, `channel is empty`, `channel is not
+ * empty`. A Boolean check is §83's `{ equals }` (`is On`, `is Off`). An `is` or `is not` whose value isn't a String (a hand-written or
+ * damaged record) is `<variable> has no check`, as Mission Control's checkPhrase. An `op` this Uplink doesn't know prints as given, `<variable>
+ * <op> <value as JSON text>` (no value: `<variable> <op>`), through `shown`, never `is Off` (88.11 item 5). Pure.
+ */
+export function checkWords(check) {
+  const v = shown(check?.variable ?? '?');
+  const op = check?.op;
+  if (Object.hasOwn(OP_SIGNS, op ?? '')) return `${v} ${OP_SIGNS[op]} ${typeof check.value === 'number' ? String(check.value) : '?'}`;
+  if ((op === 'is' || op === 'is_not') && typeof check.value !== 'string') return `${v} has no check`; // t-7462 (NIT-8): a damaged record, in Mission Control's words (varCheck.js checkPhrase)
+  if (op === 'is') return `${v} is ${quoted(check.value)}`;
+  if (op === 'is_not') return `${v} is not ${quoted(check.value)}`;
+  if (op === 'empty') return `${v} is empty`;
+  if (op === 'not_empty') return `${v} is not empty`;
+  if (op !== undefined && op !== null) { // §88.11 item 5: an op this Uplink doesn't know, as given; never §83's `is Off`
+    const o = shown(typeof op === 'string' ? op : String(JSON.stringify(op)));
+    const val = check.value === undefined || check.value === null ? undefined : JSON.stringify(check.value); // §88.2: a null value is no value
+    return val === undefined ? `${v} ${o}` : `${v} ${o} ${shown(val)}`;
+  }
+  return `${v} is ${check?.equals === true ? 'On' : 'Off'}`; // §83: equals alone
+}
 /** HH:MM for a time today, else MM-DD HH:MM (this computer's time). */
 function sinceWords(iso, now = new Date()) {
   const d = new Date(iso);
@@ -81,7 +111,7 @@ function sinceWords(iso, now = new Date()) {
 export function parkedWords(run, now = new Date()) {
   const p = run?.parked;
   if (!p || typeof p !== 'object' || typeof p.variable !== 'string') return STATE_WORDS.parked;
-  return `parked at '${waitTitle(p.variable, p.equals === true)}' since ${sinceWords(p.since, now)}`;
+  return `parked at 'Wait until ${checkWords(p)}' since ${sinceWords(p.since, now)}`; // §88.8: 88.2's words, any type
 }
 /**
  * A name as the terminal shows it (t-6583, NIT-1): a control, format or line/paragraph separator character (a newline, an escape
@@ -90,13 +120,18 @@ export function parkedWords(run, now = new Date()) {
  */
 export const shown = (s) => String(s ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => {
   const cp = c.codePointAt(0);
-  return cp === 10 ? '\\n' : cp === 13 ? '\\r' : cp === 9 ? '\\t' : `\\u${cp.toString(16).padStart(4, '0')}`;
+  if (cp === 10) return '\\n';
+  if (cp === 13) return '\\r';
+  if (cp === 9) return '\\t';
+  // t-6671 (Uplink 0.22.1's re-review NIT): an astral character as its UTF-16 pair, `\\udb40\\udc67`, as Mission Control's label,
+  // never as five hex digits
+  return [...Array(c.length).keys()].map((i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, '0')}`).join('');
 });
 /** §84.4: a `decided` line of RunDetail.waits in words, `decided at 'Deploy result': rolled_back is On → Rolled back`, or `… no rule
  *  matched → Otherwise` (rule null); null for any other line. Pure. */
 export function decidedWords(w) {
   if (!w || typeof w !== 'object' || w.k !== 'decided') return null;
-  const why = w.rule && typeof w.rule === 'object' && typeof w.rule.variable === 'string' ? `${shown(w.rule.variable)} is ${w.rule.equals === true ? 'On' : 'Off'}` : 'no rule matched';
+  const why = w.rule && typeof w.rule === 'object' && typeof w.rule.variable === 'string' ? checkWords(w.rule) : 'no rule matched'; // §88.8: 88.2's words, any type
   return `decided at '${shown(w.title ?? w.cardId ?? '?')}': ${why} → ${shown(w.outcome ?? (w.rule ? '?' : 'Otherwise'))}`; // t-6583 (NIT-1): each name shown
 }
 /** A run's state and where it is: "Running: Review (round 2 of 3), Lapras"; a parked run's card (§83.7). */
@@ -186,7 +221,7 @@ export function runDetailLines(d, { sent = null, seat = null } = {}) {
   }
   if (run.resultBranch) where.push(`result branch ${run.resultBranch}`);
   lines.push(where.join(' · '));
-  if (run.state === 'parked' && typeof run.parked?.variable === 'string') lines.push(`parked: it goes on by itself when ${run.parked.variable} is ${run.parked.equals === true ? 'On' : 'Off'} (orbit formation var get ${run.formationId ?? d.formation?.id ?? '<formation>'})`);
+  if (run.state === 'parked' && typeof run.parked?.variable === 'string') lines.push(`parked: it goes on by itself when ${checkWords(run.parked)} (orbit formation var get ${run.formationId ?? d.formation?.id ?? '<formation>'})`);
   for (const w of Array.isArray(d.waits) ? d.waits : []) { const l = decidedWords(w); if (l) lines.push(l); } // §84.4 (0.24.1)
   const sw = settingsWords(run.settings);
   if (sw) lines.push(`settings: ${sw}`);

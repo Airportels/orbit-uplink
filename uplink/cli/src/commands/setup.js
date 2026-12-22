@@ -587,7 +587,7 @@ function readJsonOrNull(p) {
 /** `<configDir>/plugins/known_marketplaces.json`'s entry for `mp`, or null. */
 export function knownEntry(configDir, mp) {
   const known = readJsonOrNull(join(configDir, 'plugins', 'known_marketplaces.json'));
-  return isObj(known) && isObj(known[mp]) ? known[mp] : null;
+  return isObj(known) && Object.hasOwn(known, mp) && isObj(known[mp]) ? known[mp] : null;
 }
 
 /** The words that say how to turn it off. */
@@ -598,11 +598,11 @@ export const offHint = (mp) => `to turn it off: /plugin → Marketplaces → ${m
  * → { write: true, done: true } | { already: true } | { off: true } | { notAdded: true } | { why }.
  */
 export function decide(settings, mp, known) {
-  const declared = (k) => isObj(settings[k]) && settings[k][mp] !== undefined;
+  const declared = (k) => isObj(settings[k]) && Object.hasOwn(settings[k], mp); // t-7462: a marketplace by its own key only (a name like `constructor`)
   const key = !declared('extraKnownMarketplaces') && declared('additionalMarketplaces') ? 'additionalMarketplaces' : 'extraKnownMarketplaces'; // the docs' alias
   const all = settings[key];
   if (all !== undefined && !isObj(all)) return { why: `its ${key} isn't an object` };
-  const entry = all?.[mp];
+  const entry = isObj(all) && Object.hasOwn(all, mp) ? all[mp] : undefined;
   if (entry !== undefined && !isObj(entry)) return { why: `its ${key}.${mp} isn't an object` };
   if (entry?.autoUpdate !== undefined && typeof entry.autoUpdate !== 'boolean') return { why: `its ${key}.${mp}.autoUpdate isn't true or false` };
   const on = entry?.autoUpdate ?? (typeof known?.autoUpdate === 'boolean' ? known.autoUpdate : undefined); // the docs' order
@@ -625,7 +625,7 @@ export function projectOverrides(mp, cwd = process.cwd()) {
     const file = join(cwd, '.claude', name);
     const v = readJsonOrNull(file);
     if (!isObj(v)) continue;
-    const key = isObj(v.extraKnownMarketplaces) && v.extraKnownMarketplaces[mp] !== undefined ? 'extraKnownMarketplaces' : isObj(v.additionalMarketplaces) && v.additionalMarketplaces[mp] !== undefined ? 'additionalMarketplaces' : null;
+    const key = isObj(v.extraKnownMarketplaces) && Object.hasOwn(v.extraKnownMarketplaces, mp) ? 'extraKnownMarketplaces' : isObj(v.additionalMarketplaces) && Object.hasOwn(v.additionalMarketplaces, mp) ? 'additionalMarketplaces' : null;
     const entry = key ? v[key][mp] : undefined;
     if (isObj(entry) && entry.autoUpdate !== true) out.push({ file, off: entry.autoUpdate === false });
   }
