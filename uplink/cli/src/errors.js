@@ -23,6 +23,13 @@ export function permissionHint(code, body) {
   return undefined;
 }
 
+/**
+ * t-7564 (the UL-0223 review's NIT-6, as orbitctl's Object.hasOwn(FORMATION_WORDS, err.code)): a word table's entry for `key` (a
+ * refusal code, a state, a method) by its own key only, so a key named as an Object.prototype name (constructor, toString) reads as
+ * no entry, never as the prototype's function. → the entry, or undefined. Pure.
+ */
+export const wordsOf = (table, key) => ((typeof key === 'string' || typeof key === 'number') && Object.hasOwn(table, key) ? table[key] : undefined);
+
 export class McError extends OrbitError {
   constructor(status, code, message, body) {
     super(message, { code: code ?? `http_${status}`, exitCode: 1, hint: permissionHint(code, body) });

@@ -19,7 +19,7 @@ import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { ownName } from '../session.js';
 import { stationFor } from './seat.js';
 import { atLeast } from './inbox.js';
@@ -137,7 +137,7 @@ export function decidedWords(w) {
 /** A run's state and where it is: "Running: Review (round 2 of 3), Lapras"; a parked run's card (§83.7). */
 export function stateWords(run) {
   if (run.state === 'parked') return parkedWords(run);
-  const s = STATE_WORDS[run.state] ?? run.state;
+  const s = wordsOf(STATE_WORDS, run.state) ?? run.state;
   if (['running', 'awaiting_approval', 'escalated'].includes(run.state) && run.stepTitle) return `${s}: ${run.stepTitle}${run.state === 'running' ? roundWords(run) : ''}${run.seatName ? `, ${run.seatName}` : ''}`;
   return s;
 }
@@ -196,7 +196,7 @@ export function settingsWords(sv) {
   if (pr?.merge === 'branch_only') out.push(`no PR: the work stays on the run's branch${pr.pushMain ? '; the default branch is pushed to its tip at the end' : ''}`);
   else if (pr) {
     out.push(`PR opens ${pr.draft ? 'as a draft' : 'ready for review'}`);
-    out.push(pr.merge === 'self_merge' ? `merged at the end (${METHOD_WORDS[pr.method] ?? pr.method ?? 'auto'})${pr.selfMergeGate === 'warn' ? ' without a gate' : ''}` : 'a person merges it');
+    out.push(pr.merge === 'self_merge' ? `merged at the end (${wordsOf(METHOD_WORDS, pr.method) ?? pr.method ?? 'auto'})${pr.selfMergeGate === 'warn' ? ' without a gate' : ''}` : 'a person merges it');
   }
   if (Array.isArray(sv.lowered) && sv.lowered.length) out.push(`stricter for ${sv.lowered.length} member${sv.lowered.length === 1 ? '' : 's'}`);
   out.push(`result: ${sv.resultToGround ? 'Desk and the sending session' : 'Desk'}`);
@@ -238,7 +238,7 @@ export function runDetailLines(d, { sent = null, seat = null } = {}) {
   if (!rt) lines.push(ended ? 'result: none (the run ended without one)' : 'result: none yet');
   else {
     lines.push(`result: task ${rt.id} (${rt.state})${rt.title ? ` "${rt.title}"` : ''}`);
-    if (run.landing) lines.push(`landing: ${LANDING_WORDS[run.landing.state] ?? run.landing.state}${run.landing.sha ? ` at ${String(run.landing.sha).slice(0, 12)}` : ''}${run.landing.why ? ` (${run.landing.why})` : ''}${run.landing.allowed === false ? " · the run's settings didn't allow it" : ''}`);
+    if (run.landing) lines.push(`landing: ${wordsOf(LANDING_WORDS, run.landing.state) ?? run.landing.state}${run.landing.sha ? ` at ${String(run.landing.sha).slice(0, 12)}` : ''}${run.landing.why ? ` (${run.landing.why})` : ''}${run.landing.allowed === false ? " · the run's settings didn't allow it" : ''}`);
     else if (ended && run.repo && run.settings) lines.push('landing: none (the PR, if any, waits for a person)');
     if (ended) lines.push(`bring it home: orbit pull ${rt.id}`);
   }

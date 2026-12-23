@@ -16,7 +16,7 @@ import { parseArgs } from '../args.js';
 import { requirePerson, readSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient } from '../mc.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { stationFor } from './seat.js';
 import { pauseState } from './pause.js';
 
@@ -51,7 +51,7 @@ const SUMMARY_WORDS = { queued: 'queued', retried: 'retried', alreadyQueued: 'al
 
 /** One row of `results` as its line (§54.6). An outcome this Uplink doesn't know is printed as Mission Control named it. Pure. */
 export function updateLine(row) {
-  const words = ROW_WORDS[row?.outcome];
+  const words = wordsOf(ROW_WORDS, row?.outcome);
   return `${row?.seatId}: ${words ? words(row) : row?.outcome}`;
 }
 
@@ -137,7 +137,7 @@ async function runUpdate(args) {
     r = await mc.call('requestUplinkUpdate', body);
   } catch (e) {
     if (e instanceof McError && e.status === 404 && !e.body?.error?.code) e.hint = NO_UPDATE_CALL;
-    else if (e instanceof McError && UPDATE_HINTS[e.code] && !e.hint) e.hint = UPDATE_HINTS[e.code];
+    else if (e instanceof McError && wordsOf(UPDATE_HINTS, e.code) && !e.hint) e.hint = wordsOf(UPDATE_HINTS, e.code);
     throw e;
   }
   if (args.json) { console.log(JSON.stringify(r)); return 0; }
@@ -170,7 +170,7 @@ export async function run(argv) {
   try {
     rows = await mc.call('listMyOrbiters', { stationId });
   } catch (e) {
-    if (e instanceof McError && HINTS[e.code] && !e.hint) e.hint = HINTS[e.code];
+    if (e instanceof McError && wordsOf(HINTS, e.code) && !e.hint) e.hint = wordsOf(HINTS, e.code);
     throw e;
   }
   const out = (Array.isArray(rows) ? rows : []).map(orbiterOut);

@@ -27,7 +27,7 @@ import { requirePerson, readSeat, isGroundSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient } from '../mc.js';
 import { sessionIn } from '../session.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { stationFor } from './seat.js';
 import { press } from './pause.js';
 import { whenWords, quoted, shown } from './runs.js';
@@ -324,7 +324,7 @@ async function runChange(args, { reset }) {
     const formation = e.code === 'not_found' && /^no Formation /.test(String(e.body?.error?.message ?? '')); // the Formation's 404, not the variable's
     const words = refusalWords(e.code, { name, fname, ref, stationId, field: e.details?.field, seatId: seat.seatId, formation, varType: e.details?.varType ?? null });
     if (words) [e.message, e.hint] = [`${words[0]} [${e.code}]`, words[1]];
-    else if (HINTS[e.code] && !e.hint) e.hint = HINTS[e.code];
+    else if (wordsOf(HINTS, e.code) && !e.hint) e.hint = wordsOf(HINTS, e.code);
     return e;
   };
   let res;

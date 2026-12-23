@@ -62,7 +62,7 @@ import { parseArgs } from '../args.js';
 import { requireSeat, readPerson } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
 import { getIdToken } from '../auth.js';
-import { OrbitError, McError, workTargetHint } from '../errors.js';
+import { OrbitError, McError, workTargetHint, wordsOf } from '../errors.js';
 import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
 import { resolveSendRefs, lineFor } from '../repo.js';
 import { putBundle } from '../bundle.js';
@@ -179,11 +179,11 @@ function print(result, args) {
 /** §25.3's refusals of `--space` (§32.1 line 9), in words: → an OrbitError, or null when `e` isn't one of them. */
 function spaceRefusal(e, { space, after }) {
   if (!(e instanceof McError) || !space) return null;
-  const words = {
+  const words = wordsOf({
     not_found: [`you aren't in that station: ${space} isn't a station (a space) of yours`, 'see orbit stations for the ones you are in'],
     station_archived: [`that station is archived: ${space} takes no new tasks`, 'send it to another station (orbit stations), or leave --space out for your own'],
     too_many_open_here: [`you have too many open tasks in that station: ${space} is at its limit (maxOpen)`, 'close or cancel one of your tasks there first, or send it to another station'],
-  }[e.code];
+  }, e.code);
   if (!words) return null;
   if (e.code === 'not_found' && after && !/space/i.test(e.message)) return null; // --after's 404 (a task of yours), not the space's
   return new OrbitError(words[0], { code: e.code, exitCode: 1, hint: words[1] });
@@ -209,7 +209,7 @@ const PICK_CHECK_MS = 10_000;
 
 /** A local refusal of the pick: Mission Control's words, ending ` [<code>]` as its own do (mc.js), exit 1. */
 function pickRefusal(code, id, pool) {
-  const [words, hint] = PICK_WORDS[code] ?? [(x) => `${x} can't take a task now (${code})`, 'see orbit orbiters'];
+  const [words, hint] = wordsOf(PICK_WORDS, code) ?? [(x) => `${x} can't take a task now (${code})`, 'see orbit orbiters'];
   return new OrbitError(`${words(id, pool)} [${code}]`, { code, exitCode: 1, hint });
 }
 
@@ -248,9 +248,9 @@ function withSendHints(e, { after, space, orbiterId }) {
   const words = spaceRefusal(e, { space, after });
   if (words) return words;
   if (!(e instanceof McError)) return e;
-  if (PICK_WORDS[e.code]) { // §41 G8: Mission Control's message as it came, without the `createTask:` prefix and the HTTP status
+  if (wordsOf(PICK_WORDS, e.code)) { // §41 G8: Mission Control's message as it came, without the `createTask:` prefix and the HTTP status
     const message = typeof e.body === 'object' && typeof e.body?.error?.message === 'string' ? e.body.error.message : e.message;
-    return new OrbitError(`${message} [${e.code}]`, { code: e.code, exitCode: 1, hint: PICK_WORDS[e.code][1] });
+    return new OrbitError(`${message} [${e.code}]`, { code: e.code, exitCode: 1, hint: wordsOf(PICK_WORDS, e.code)[1] });
   }
   const d = (e.body && typeof e.body === 'object' ? e.body.error?.details : null) ?? {};
   const ids = Array.isArray(d.taskIds) ? d.taskIds : [];
@@ -448,7 +448,7 @@ function formationRefusal(e, { name, repo, space }) {
   }
   const spaceWords = e.code === 'not_found' && !/space/i.test(e.message) ? null : spaceRefusal(e, { space });
   if (spaceWords) return spaceWords;
-  const words = FORMATION_WORDS[e.code];
+  const words = wordsOf(FORMATION_WORDS, e.code);
   if (!words) return e;
   const [msg, hint] = words(name, d, repo);
   return new OrbitError(`${msg} [${e.code}]`, { code: e.code, exitCode: 1, hint });
@@ -536,9 +536,9 @@ const LOWERED_WHY = { setting: 'its own setting for the repo', access: 'its read
  */
 export function loweredWords(l, members) {
   const who = (members ?? []).find((m) => m.seatId === l.seatId)?.name ?? l.seatId;
-  const head = `${LOWERED_WHAT[l.what] ?? l.what} ${l.from === null || l.from === undefined ? '' : `${l.from} `}`;
+  const head = `${wordsOf(LOWERED_WHAT, l.what) ?? l.what} ${l.from === null || l.from === undefined ? '' : `${l.from} `}`;
   if ((l.to === null || l.to === undefined) && (l.why === null || l.why === undefined)) return `${head}lowered by its own setting, for ${who}`;
-  return `${head}→ ${l.to ?? '?'}, for ${who}${l.why === null || l.why === undefined ? '' : ` (${LOWERED_WHY[l.why] ?? l.why})`}`;
+  return `${head}→ ${l.to ?? '?'}, for ${who}${l.why === null || l.why === undefined ? '' : ` (${wordsOf(LOWERED_WHY, l.why) ?? l.why})`}`;
 }
 /** A ready item's members as "Name (Role)", the role from the readiness' members. */
 const whoOf = (item, members) => (Array.isArray(item.members) ? item.members : []).map((x) => {
@@ -581,7 +581,7 @@ export const READY_WORDS = Object.freeze({
   push_main: () => 'at the end the run pushes the default branch to its tip: no PR, no checks.',
 });
 export function readyItemWords(item, r, { name, repo } = {}) {
-  const words = READY_WORDS[item?.code];
+  const words = wordsOf(READY_WORDS, item?.code);
   const c = { name, repo: r?.target?.repo ?? repo ?? null, who: whoOf(item ?? {}, r?.members), r: r ?? {} };
   return words ? words(item, c) : `${item?.code ?? 'unknown'}${c.who.length ? ` (${listWords(c.who)})` : ''}.`;
 }
@@ -597,7 +597,7 @@ function prWords(pr) {
 export function readyLines(r, { name, repo } = {}) {
   const lines = [`Ready check: ${r.ok ? 'ready' : 'not ready'}${name ? ` (${name})` : ''}`];
   lines.push('  members:');
-  for (const m of r.members ?? []) lines.push(`    ${m.name ?? m.seatId} · ${m.role || (m.isOrchestrator ? 'Orchestrator' : '?')} · ${STATE_WORDS[m.state] ?? m.state}${m.state === 'asleep' && m.wake === 'auto' ? ' (wakes by itself)' : ''} · ${m.repo === null || m.repo === undefined ? 'Factory' : REPO_STATE_WORDS[m.repo] ?? m.repo}${m.uplinkOk === false ? ` · Uplink ${m.uplink ?? '?'} too old` : ''}`);
+  for (const m of r.members ?? []) lines.push(`    ${m.name ?? m.seatId} · ${m.role || (m.isOrchestrator ? 'Orchestrator' : '?')} · ${wordsOf(STATE_WORDS, m.state) ?? m.state}${m.state === 'asleep' && m.wake === 'auto' ? ' (wakes by itself)' : ''} · ${m.repo === null || m.repo === undefined ? 'Factory' : wordsOf(REPO_STATE_WORDS, m.repo) ?? m.repo}${m.uplinkOk === false ? ` · Uplink ${m.uplink ?? '?'} too old` : ''}`);
   const t = r.target ?? {};
   if (t.kind === 'repo') lines.push(`  works in: ${t.repo}, on the run's own branch ${t.branch ?? 'orbit/<runId>-<slug>'}${t.repoOnly ? ' (repo only: nothing of the work goes to the Factory)' : ''}`);
   else if (t.kind === 'pick') lines.push(Array.isArray(t.repos) && t.repos.length ? `  works in: one of ${listWords(t.repos)}: name it with --repo` : "  works in: none of the Formation's repos yet: a manager adds one (its Repos tab)"); // t-2260: MC's pick on a repo error

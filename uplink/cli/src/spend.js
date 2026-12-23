@@ -48,8 +48,18 @@ export const SPEND_SESSION_RE = /^[A-Za-z0-9-]{8,64}$/;
 /** The byModel key the models past the tenth add into. */
 export const SPEND_OTHER_MODEL = 'other';
 
-/** §69.1's day of the instant `ms`. */
-export const spendDayOf = (ms) => new Date(ms + SPEND_DAY_OFFSET_MS).toISOString().slice(0, 10);
+/** A day as §69.1 writes it: YYYY-MM-DD. */
+export const SPEND_DAY_RE = /^\d{4}-\d\d-\d\d$/;
+/**
+ * §69.1's day of the instant `ms`; null when it has none in YYYY-MM-DD (t-7564, the UL-0223 review's NIT-8: an instant past Date's
+ * range, or one whose year isn't four digits), so a collect counts that call as a bad line and goes on rather than throwing.
+ */
+export const spendDayOf = (ms) => {
+  const d = new Date(ms + SPEND_DAY_OFFSET_MS);
+  if (!Number.isFinite(d.getTime())) return null;
+  const day = d.toISOString().slice(0, 10);
+  return SPEND_DAY_RE.test(day) ? day : null;
+};
 export const spendIsModelId = (s) => typeof s === 'string' && SPEND_MODEL_RE.test(s);
 
 /**
@@ -89,11 +99,18 @@ export function spendCountsOf(usage, model) {
   };
 }
 
+/** §89.1: `o[k]` by its own key only, else undefined (a session id or a file named `constructor` reads nothing). Pure. */
+const spendOwn = (o, k) => (o && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined);
+
+/** §89.1: a model's count in a byModel map by its own key only (a model named `constructor` is counted as a number, like any
+ *  other), 0 when absent. Pure. */
+export const spendModelCount = (byModel, m) => spendOwn(byModel, m) ?? 0;
+
 /** Add counts `b` into `a` (both { the six counts, byModel }), in place. → a. */
 export function spendAdd(a, b) {
   for (const k of SPEND_COUNT_FIELDS) a[k] = (a[k] ?? 0) + (b[k] ?? 0);
   a.byModel = a.byModel ?? {};
-  for (const [m, n] of Object.entries(b.byModel ?? {})) a.byModel[m] = (a.byModel[m] ?? 0) + n;
+  for (const [m, n] of Object.entries(b.byModel ?? {})) a.byModel[m] = spendModelCount(a.byModel, m) + n; // §89.1: by its own key
   return a;
 }
 /** A day's total: input + both cache writes + cacheRead + output (69.1). */
@@ -195,7 +212,7 @@ function spendNewerMark(fromMark, fromPending) {
 /** Session `sid`'s read mark in Orbit home `home` ({ files, at }), or null: no mark yet (69.2: the claim, or the transcript's start). */
 export function spendMarkOf(home, sid) {
   const P = spendPaths(home);
-  return spendNewerMark(spendReadJson(P.mark)[sid], spendReadJson(P.pending)[sid]?.mark);
+  return spendNewerMark(spendOwn(spendReadJson(P.mark), sid), spendOwn(spendReadJson(P.pending), sid)?.mark);
 }
 
 /**
@@ -208,7 +225,7 @@ export function spendSendLock(home, waitMs = 0) {
 
 /** The pending counts of session `sid` in Orbit home `home` ({ from, to, days }, without the mark's copy), or null. */
 export function spendPendingOf(home, sid) {
-  const e = spendReadJson(spendPaths(home).pending)[sid];
+  const e = spendOwn(spendReadJson(spendPaths(home).pending), sid);
   if (!(e && typeof e === 'object' && e.days && Object.keys(e.days).length)) return null;
   const { mark: _mark, ...counts } = e;
   return counts;
@@ -231,10 +248,11 @@ export function spendCollect({ home, sessionId, transcript, sinceMs = null, nowM
   try {
     const marks = spendReadJson(P.mark);
     const pendings = spendReadJson(P.pending);
-    const known = spendNewerMark(marks[sessionId], pendings[sessionId]?.mark); // NIT-3: the pending entry's copy when it is newer
+    const known = spendNewerMark(spendOwn(marks, sessionId), spendOwn(pendings, sessionId)?.mark); // NIT-3: the pending entry's copy when it is newer
     const had = Boolean(known);
     const mark = had ? { files: { ...known.files } } : { files: {} };
-    const pend = pendings[sessionId] && typeof pendings[sessionId] === 'object' && pendings[sessionId].days ? pendings[sessionId] : { from: null, to: null, days: {} };
+    const had0 = spendOwn(pendings, sessionId);
+    const pend = had0 && typeof had0 === 'object' && had0.days ? had0 : { from: null, to: null, days: {} };
     const added = { calls: 0, total: 0 };
     let bad = 0;
     for (const file of spendFiles(transcript)) {
@@ -242,7 +260,7 @@ export function spendCollect({ home, sessionId, transcript, sinceMs = null, nowM
       if (file !== transcript) { try { text = fs.readFileSync(file, 'utf8'); } catch { continue; } }
       const read = spendCallsIn(text);
       bad += read.bad;
-      const after = mark.files[file];
+      const after = spendOwn(mark.files, file);
       let start = 0;
       if (typeof after === 'string') {
         const at = read.calls.findIndex((c) => c.id === after);
@@ -257,9 +275,9 @@ export function spendCollect({ home, sessionId, transcript, sinceMs = null, nowM
         if (!c.settled) break; // the call still being written: the next collect counts it
         mark.files[file] = c.id;
         if (countNone || c.model === '<synthetic>' || !c.usage) continue;
-        if (!Number.isFinite(c.ms)) { bad += 1; continue; }
+        const day = Number.isFinite(c.ms) ? spendDayOf(c.ms) : null;
+        if (day === null) { bad += 1; continue; } // no time, or (NIT-8) one with no YYYY-MM-DD day: a bad line, the rest still counted
         if (!had && sinceMs !== null && c.ms < sinceMs) continue; // before the claim: an earlier task's, already sent or not ours
-        const day = spendDayOf(c.ms);
         const counts = spendCountsOf(c.usage, c.model);
         pend.days[day] = spendAdd(pend.days[day] ?? {}, counts);
         const iso = new Date(c.ms).toISOString();
@@ -327,14 +345,14 @@ export function spendClear(home, sid, block) {
   if (!release) return false;
   try {
     const pendings = spendReadJson(P.pending);
-    const pend = pendings[sid];
+    const pend = spendOwn(pendings, sid);
     if (!pend || !pend.days) return true;
     for (const d of block.sent ?? block.days) {
       const c = pend.days[d.day];
       if (!c) continue;
       for (const k of SPEND_COUNT_FIELDS) c[k] = Math.max(0, (c[k] ?? 0) - (d[k] ?? 0));
       for (const [m, n] of Object.entries(d.byModel ?? {})) {
-        if (c.byModel?.[m] !== undefined) { c.byModel[m] -= n; if (c.byModel[m] <= 0) delete c.byModel[m]; }
+        if (spendOwn(c.byModel, m) !== undefined) { c.byModel[m] -= n; if (c.byModel[m] <= 0) delete c.byModel[m]; } // §89.1: by its own key
       }
       if (c.calls <= 0 && spendTotal(c) <= 0) delete pend.days[d.day];
     }

@@ -65,7 +65,8 @@ function readStrict(p) {
 export const readGroundTasks = () => readStrict(groundPaths.tasks());
 /** Session `sid`'s open task { taskId, title, startedAt, lastReportAt }, or null (GroundStateError when unreadable). */
 export function openTask(sid) {
-  const e = isSessionId(sid) ? readGroundTasks()[sid] : null;
+  const all = isSessionId(sid) ? readGroundTasks() : null;
+  const e = all && Object.hasOwn(all, sid) ? all[sid] : null; // §89.1: its own key only
   return e && typeof e === 'object' && typeof e.taskId === 'string' ? e : null;
 }
 /** Change the file under its lock: `fn(all)` edits the object in place. → true, or false when the lock is busy past 3 s. */
@@ -139,7 +140,8 @@ export function noteStartFailed(sid, why, nowMs = Date.now()) {
 }
 /** Session `sid`'s failed start ({ at, why }) while under START_FAILED_TTL_MS old, else null. Never throws. */
 export function startFailedOf(sid, nowMs = Date.now()) {
-  const e = isSessionId(sid) ? readJsonSoft(groundPaths.startFailed())?.[sid] : null;
+  const v = isSessionId(sid) ? readJsonSoft(groundPaths.startFailed()) : null;
+  const e = v && typeof v === 'object' && Object.hasOwn(v, sid) ? v[sid] : null; // §89.1: its own key only
   const at = Date.parse(e?.at);
   return e && at <= nowMs + 5000 && nowMs - at < START_FAILED_TTL_MS ? { at: e.at, why: typeof e.why === 'string' ? e.why : 'unknown' } : null;
 }

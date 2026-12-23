@@ -13,7 +13,7 @@ import { requireSeat, readSeat, orbitHome, ensureHome, isGroundSeat } from '../s
 import { setUntracked, isUntracked, keptContract, refreshContract, contractAtLeast } from '../ground-task.js';
 import { spendAtTracking, transcriptOf } from '../ground-spend.js';
 import { seatClient, onOverUse } from '../mc.js';
-import { McError, OrbitError } from '../errors.js';
+import { McError, OrbitError, wordsOf } from '../errors.js';
 import { claudeSessionId, CLAUDE_SESSION_RE, otherTabLine, takeOverLine, sameSessionLine, lastActiveWords, sessionsDir, isPlainMarked, OTHER_SEAT_LINE } from '../session.js';
 import { collectStatus, formatBlock, stuckFor, hookRules } from './status.js';
 import { isWindows } from '../platform.js';
@@ -82,7 +82,7 @@ export async function run(argv) {
     if (op === 'untrack') process.stderr.write("tracking is off on this device (the hooks and the spend reader stop), but Mission Control didn't hear it: run orbit session untrack again to tell it\n");
     if (isTooOld(e)) throw new OrbitError('orbit session needs Mission Control 0.15.0 (this station runs an older one); every other command works as before', { code: 'mc_too_old', exitCode: 1 });
     if (e?.code === 'session_other_seat') { process.stderr.write(`${OTHER_SEAT_LINE}\n`); return 1; } // V179, found by this call
-    if (e instanceof McError && HINTS[e.code]) e.hint = HINTS[e.code];
+    if (e instanceof McError && wordsOf(HINTS, e.code)) e.hint = wordsOf(HINTS, e.code);
     throw e;
   }
   if (args.json) {

@@ -15,7 +15,7 @@ import { requirePerson, readSeat, isGroundSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient, isUnknownIdentity } from '../mc.js';
 import { sessionIn, dropBinding, writeBinding, OTHER_SEAT_LINE } from '../session.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 
 export const PAUSE_USAGE = 'orbit pause <orbiterId> [--note "…"] [--json]';
 export const UNPAUSE_USAGE = 'orbit unpause <orbiterId> [--json]';
@@ -127,7 +127,7 @@ async function runVerb(verb, argv) {
     }
     const words = refusalWords(e.code, { verb, id, stationId, field: e.details?.field, seatId: seat.seatId });
     if (words) [e.message, e.hint] = [words[0], words[1]];
-    else if (HINTS[e.code] && !e.hint) e.hint = HINTS[e.code];
+    else if (wordsOf(HINTS, e.code) && !e.hint) e.hint = wordsOf(HINTS, e.code);
     throw e;
   }
   if (args.json) { console.log(JSON.stringify(row)); return 0; }

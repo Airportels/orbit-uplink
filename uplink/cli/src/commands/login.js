@@ -19,7 +19,7 @@ import { parseArgs } from '../args.js';
 import { readConfig, writePerson, readPerson, readPersonRaw, restorePersonRaw, paths, fileMode } from '../store.js';
 import { authEmulatorHost, identityToolkitBase, webApiKey, decodeJwt } from '../auth.js';
 import { personClient } from '../mc.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { cmdExe } from '../platform.js';
 
 /** §32.1 line 12: what `orbit login` says when Orbit refuses an account with no invite (403 not_invited). Never the address. */
@@ -30,7 +30,7 @@ export const DOMAIN_NOT_ALLOWED = "This Google account can't join Orbit. Sign in
 export const EMAIL_NOT_VERIFIED = "Your Google account's email isn't verified";
 /** The words for each refusal registerPerson gives a sign-in (34.3), by code; `notInvited` is the caller's own (login's, setup's). */
 export function refusalWords(code, { notInvited = NOT_INVITED } = {}) {
-  return { not_invited: notInvited, domain_not_allowed: DOMAIN_NOT_ALLOWED, email_not_verified: EMAIL_NOT_VERIFIED }[code] ?? null;
+  return wordsOf({ not_invited: notInvited, domain_not_allowed: DOMAIN_NOT_ALLOWED, email_not_verified: EMAIL_NOT_VERIFIED }, code) ?? null;
 }
 
 const DEV_DOMAIN = 'airportels.asia'; // the Auth emulator's fake sign-in only

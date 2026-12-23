@@ -16,7 +16,7 @@
 import { parseArgs } from '../args.js';
 import { requireSeat } from '../store.js';
 import { seatClient } from '../mc.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { ownerFlags, onConflict } from '../session.js';
 
 const HINTS = (taskId, task) => ({
@@ -67,7 +67,7 @@ export async function run(argv) {
     if (code !== null) return code;
     const words = formationWords(e, taskId, task);
     if (words) throw words;
-    if (e instanceof McError && HINTS(taskId, task)[e.code]) e.hint = HINTS(taskId, task)[e.code];
+    if (e instanceof McError && wordsOf(HINTS(taskId, task), e.code)) e.hint = wordsOf(HINTS(taskId, task), e.code);
     throw e;
   }
   const closed = res?.task ?? {};

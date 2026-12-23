@@ -11,7 +11,7 @@
 // t-2066 (V955, Mission Control 0.21.15 after t-1895): `landed.method` is null for auto or a person's merge, and `landed.why` says who
 // merged (orbitctl or a person): the line drops the method words when it is null (never "?") and ends with the why when there is one.
 // An older Mission Control's FYI (a method always, no why) shows exactly as before.
-import { McError } from './errors.js';
+import { McError, wordsOf } from './errors.js';
 
 export const ITEM_KINDS = ['go', 'decision', 'action', 'wake', 'alert', 'fyi'];
 /** §53.1: Mission Control 0.16.0's kind for a blocked report without an ask. Asked for by name only with a fallback (0.15.0 refuses it). */
@@ -32,7 +32,7 @@ export const ITEM_HINTS = {
 };
 
 export function withItemHints(e) {
-  if (e instanceof McError && ITEM_HINTS[e.code] && !e.hint) e.hint = ITEM_HINTS[e.code];
+  if (e instanceof McError && wordsOf(ITEM_HINTS, e.code) && !e.hint) e.hint = wordsOf(ITEM_HINTS, e.code);
   return e;
 }
 
@@ -148,7 +148,7 @@ const oneLine = (v) => String(v).replace(/\s+/g, ' ').trim();
  */
 export function landedWords(l) {
   const sha = typeof l?.sha === 'string' ? l.sha.slice(0, 12) : '?';
-  const method = l?.method === null || l?.method === undefined ? null : METHOD_WORDS[l.method] ?? oneLine(l.method);
+  const method = l?.method === null || l?.method === undefined ? null : wordsOf(METHOD_WORDS, l.method) ?? oneLine(l.method);
   const why = typeof l?.why === 'string' && oneLine(l.why) ? oneLine(l.why) : null;
   return `${l?.repo ?? '?'} · ${l?.prUrl ? `PR ${l.prUrl}` : 'no PR'} · ${sha}${method ? ` · ${method}` : ''}${why ? ` · ${why}` : ''}${l?.allowed === false ? " · the run's settings didn't allow it" : ''}`;
 }

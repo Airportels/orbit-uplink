@@ -17,7 +17,7 @@ import { parseArgs } from '../args.js';
 import { requirePerson } from '../store.js';
 import { getIdToken } from '../auth.js';
 import { personClient, mcBaseUrl } from '../mc.js';
-import { OrbitError, McError } from '../errors.js';
+import { OrbitError, McError, wordsOf } from '../errors.js';
 import { firstPrompt } from '../first-prompt.js';
 import { stationFor } from './seat.js';
 import { isWindows } from '../platform.js';
@@ -113,7 +113,7 @@ export function pasteBlock({ name, stationId, accountLabel, mcUrl, host, where, 
 }
 
 function withHints(e) {
-  if (e instanceof McError && HINTS[e.code] && !e.hint) e.hint = HINTS[e.code];
+  if (e instanceof McError && wordsOf(HINTS, e.code) && !e.hint) e.hint = wordsOf(HINTS, e.code);
   return e;
 }
 
