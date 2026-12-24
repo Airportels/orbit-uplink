@@ -15,6 +15,8 @@
 // or `… no rule matched → Otherwise`. Below 0.24.1 there is no such line in waits, so none shows.
 // §88.8 (Uplink 0.22.2, Mission Control 0.24.5): the parked line, the decided line and the run's parked line say a check in 88.2's
 // words through one function, checkWords (`max_deploys ≥ 2`, `channel is "canary"`); a Boolean's as before.
+// §90.6 (Uplink 0.22.4, t-10255): orbit run prints an ended run's `orbit pull` line only to its sender (run.senderHandle is the signed-in
+// person's handle); to anyone else "Its sender has the result. orbit pull t-N works only if you may read the whole station." (pullLine).
 import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
@@ -202,8 +204,17 @@ export function settingsWords(sv) {
   out.push(`result: ${sv.resultToGround ? 'Desk and the sending session' : 'Desk'}`);
   return out.join(' · ');
 }
-/** RunDetail (getRun) as §73.6's sample; `sent` is the MyRunRow of a run this person sent, when listMyRuns found it. */
-export function runDetailLines(d, { sent = null, seat = null } = {}) {
+/**
+ * §90.6 (Uplink 0.22.4, t-10255): an ended run's result line. Its sender (`mine`: run.senderHandle is the signed-in person's handle)
+ * is told `orbit pull`; anyone else that the sender has it, since from Mission Control 0.24.9 only its sender, or a person who may
+ * read the whole station, opens the result task.
+ */
+export const pullLine = (taskId, mine) => (mine ? `bring it home: orbit pull ${taskId}` : `Its sender has the result. orbit pull ${taskId} works only if you may read the whole station.`);
+/**
+ * RunDetail (getRun) as §73.6's sample; `sent` is the MyRunRow of a run this person sent, when listMyRuns found it; `mine` whether the
+ * signed-in person sent it (§90.6: by run.senderHandle, not by whether listMyRuns found it).
+ */
+export function runDetailLines(d, { sent = null, seat = null, mine = false } = {}) {
   const run = d.run ?? {};
   const lines = [`${run.id} "${run.title}" · ${d.formation?.name ?? run.formationName ?? run.formationId}${d.formation?.archived ? ' (archived)' : ''} · ${stateWords(run)}`];
   let from = '';
@@ -240,7 +251,7 @@ export function runDetailLines(d, { sent = null, seat = null } = {}) {
     lines.push(`result: task ${rt.id} (${rt.state})${rt.title ? ` "${rt.title}"` : ''}`);
     if (run.landing) lines.push(`landing: ${wordsOf(LANDING_WORDS, run.landing.state) ?? run.landing.state}${run.landing.sha ? ` at ${String(run.landing.sha).slice(0, 12)}` : ''}${run.landing.why ? ` (${run.landing.why})` : ''}${run.landing.allowed === false ? " · the run's settings didn't allow it" : ''}`);
     else if (ended && run.repo && run.settings) lines.push('landing: none (the PR, if any, waits for a person)');
-    if (ended) lines.push(`bring it home: orbit pull ${rt.id}`);
+    if (ended) lines.push(pullLine(rt.id, mine));
   }
   return lines;
 }
@@ -259,11 +270,12 @@ export async function runRun(argv) {
     throw e;
   }
   const { seat, contract } = await seatAndContract();
+  const mine = typeof d?.run?.senderHandle === 'string' && d.run.senderHandle !== '' && d.run.senderHandle === person.handle; // §90.6
   let sent = null; // best effort: where the run was sent from (MyRunRow.via, seatId, session), for a run this person sent
-  if (d?.run?.senderHandle && d.run.senderHandle === person.handle && (!contract || atLeast(contract, RUNS_MIN_CONTRACT))) {
+  if (mine && (!contract || atLeast(contract, RUNS_MIN_CONTRACT))) {
     sent = await mc.call('listMyRuns', { stationId, filter: 'all', limit: 100 }).then((r) => (r?.runs ?? []).find((x) => x.id === d.run.id) ?? null, () => null);
   }
   if (args.json) { console.log(JSON.stringify({ ...d, ...(sent && { sent: { via: sent.via, seatId: sent.seatId, ...(sent.session && { session: sent.session }) } }) })); return 0; }
-  for (const l of runDetailLines(d, { sent, seat })) console.log(l);
+  for (const l of runDetailLines(d, { sent, seat, mine })) console.log(l);
   return 0;
 }

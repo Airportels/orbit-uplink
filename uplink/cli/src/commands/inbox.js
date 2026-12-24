@@ -21,6 +21,9 @@
 // its tasks): a line says they were left out, and `--json` gives `results: null`, `landings: null` and `runs: "skipped"`. A run FYI
 // page that fails or passes the client's limit keeps the rows read before it, under the line `run results: not all read (page N:
 // <code or timeout>)`; `--json` adds `runsError` ({ page, code }); the exit code stays 0.
+// §90.6 (Uplink 0.22.4, t-10255): a task whose digest carries an `error` (from Mission Control 0.24.9, a task the seat may not read), or
+// whose getTask fallback failed, prints "(can't be read)" in place of "(no report yet)"; `--json` gives that task `unread: true`, and
+// nothing else in it changes.
 import { parseArgs } from '../args.js';
 import { readBinding, claudeSessionId } from '../session.js';
 import { requireSeat, readPerson, isGroundSeat } from '../store.js';
@@ -93,7 +96,7 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   return tasks.map((t, i) => {
     const d = details[i];
     const side = t.createdBy?.seatId === seat.seatId ? 'created' : t.assignedSeatId !== seat.seatId && t.alsoReportTo?.seatId === seat.seatId ? 'reported' : 'assigned'; // §73.2: a run's result
-    return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side };
+    return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side, ...(d === UNREAD && { unread: true }) }; // §90.6
   });
 }
 
@@ -105,12 +108,18 @@ const fromTask = (d) => ({
   steer: [...(d?.notes ?? [])].filter((n) => typeof n?.body === 'string' && n.body.startsWith('steer: ')).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null,
 });
 
-/** Each task's getTask answer as a digest, null where getTask failed: the inbox before 0.21.8, and a refused digest chunk's fallback. */
-const viaGetTask = (mc, tasks) => Promise.all(tasks.map((t) => mc.call('getTask', { taskId: t.id }).then(fromTask, () => null)));
+/**
+ * §90.6 (Uplink 0.22.4, t-10255): the detail of a task that can't be read (its digest carries an `error`, or its getTask failed): the
+ * row says "(can't be read)" in place of "(no report yet)", and `--json` gives the task `unread: true`. One value, so a check is `===`.
+ */
+const UNREAD = Object.freeze({ unread: true });
+
+/** Each task's getTask answer as a digest, UNREAD where getTask failed: the inbox before 0.21.8, and a refused digest chunk's fallback. */
+const viaGetTask = (mc, tasks) => Promise.all(tasks.map((t) => mc.call('getTask', { taskId: t.id }).then(fromTask, () => UNREAD)));
 
 /**
- * §68.5: the tasks' digests in their order, DIGESTS_MAX a call (one call for --limit's default), each null where Mission Control
- * answered { taskId, error } or nothing for it. A chunk Mission Control refused (a system slot's 403 system_slot, a 5xx) is read
+ * §68.5: the tasks' digests in their order, DIGESTS_MAX a call (one call for --limit's default), each UNREAD where Mission Control
+ * answered { taskId, error } (§90.6) and null where it answered nothing for it. A chunk Mission Control refused (a system slot's 403 system_slot, a 5xx) is read
  * task by task with getTask instead, so its rows look as they did before 0.21.8 (t-1371 N5).
  */
 async function digestsOf(mc, tasks) {
@@ -120,7 +129,7 @@ async function digestsOf(mc, tasks) {
     const r = await mc.call('getTaskDigests', { taskIds: part.map((t) => t.id) }).then((x) => x, () => null);
     if (r === null) { out.push(...(await viaGetTask(mc, part))); continue; }
     const digests = Array.isArray(r?.digests) ? r.digests : [];
-    part.forEach((t, j) => { const d = digests[j]; out.push(d && !d.error && d.task?.id === t.id ? d : null); });
+    part.forEach((t, j) => { const d = digests[j]; out.push(d?.error ? UNREAD : d && d.task?.id === t.id ? d : null); });
   }
   return out;
 }
@@ -200,7 +209,7 @@ export async function markSeen(tasks, { mark, seat, mc, claude = claudeSessionId
 export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {}) {
   if (!items.length) return `inbox empty for ${seat.seatId} (no open tasks created by or assigned to me)`;
   const lines = [];
-  for (const { task: t, latestReport: r, notes, side, steer } of items) {
+  for (const { task: t, latestReport: r, notes, side, steer, unread } of items) {
     const who = side === 'created' ? `→ ${t.assignedSeatId}` : side === 'reported' ? '← the run' : `← ${t.createdBy?.seatId ?? '?'}`;
     const what = side === 'reported' || t.kind === 'formation' ? `result of run ${t.formation?.runId ?? '?'}${t.repo ? ` (${t.repo})` : ''}` : t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
     lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
@@ -212,7 +221,7 @@ export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {})
     else if (r) {
       const did = (r.did ?? []).slice(-2).join('; ');
       lines.push(`        ${r.kind} by ${r.seatId} ${when(r.createdAt)}${r.state ? ` · state: ${r.state}` : ''}${did ? ` · did: ${did}` : ''}${r.need ? ` · need: ${r.need}` : ''}${r.next ? ` · next: ${r.next}` : ''}${r.links?.pr ? ` · pr ${r.links.pr}` : ''}${r.links?.branch ? ` · branch ${r.links.branch}` : ''}`);
-    } else lines.push('        (no report yet)');
+    } else lines.push(unread ? "        (can't be read)" : '        (no report yet)'); // §90.6
     if (steer) lines.push(`        ${steer.body.slice(0, 5)} (${when(steer.createdAt)}): ${steer.body.slice(7)}`); // the whole note: never clipped (V201)
   }
   return lines.join('\n');
@@ -248,7 +257,7 @@ export async function run(argv) {
       results: items.results ?? null, // §56.9 R19
       ...(runs ? items.landings?.length && { landings: items.landings } : { landings: null, runs: 'skipped' }), // §73.7: only when there is one; §74.4.1
       ...(items.runsError && { runsError: items.runsError }), // §74.4.2
-      tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }) })),
+      tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }), ...(i.unread && { unread: true }) })), // §90.6
     }, null, 2));
     await seenAfter(tasks, order, seat);
     return 0;

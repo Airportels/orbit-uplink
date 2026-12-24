@@ -56,11 +56,13 @@
 // the call), or a check that fails: one line, "ready check skipped: <why>", and the send goes on as before (--check then exits 1). The
 // new refusals of the send (formation_repo_only, pick_repo, member_too_old, no_writer, self_merge_needs_gate, …) read in words
 // (FORMATION_WORDS).
+// §90.6 (Uplink 0.22.4, t-10255): `--resume` on a 404 `not_found` for the task (getTask, createUpload, confirmUpload; not http_404, nor
+// the session resolver's) says "There's no task t-N you can open: it isn't there, or it isn't yours.", exit 1 as before.
 import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
-import { requireSeat, readPerson } from '../store.js';
-import { seatClient, personClient } from '../mc.js';
+import { requireSeat, readPerson, readSeat, isGroundSeat } from '../store.js';
+import { seatClient, personClient, noTaskError } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { OrbitError, McError, workTargetHint, wordsOf } from '../errors.js';
 import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
@@ -307,7 +309,8 @@ const bundleOf = (b) => ({ size: b.size, tip: b.sha, mode: b.mode, ...(b.start &
 
 async function resume({ args, seat, mc, say }) {
   const taskId = String(args.resume);
-  const { task } = await mc.call('getTask', { taskId });
+  const gone = (e) => noTaskError(e, taskId); // §90.6 (t-10255): the task's 404 (getTask, createUpload, confirmUpload) in its words
+  const { task } = await mc.call('getTask', { taskId }).catch((e) => { throw gone(e); });
   if (task.createdBy?.seatId !== seat.seatId) throw new OrbitError(`task ${taskId} was created by ${task.createdBy?.seatId}, not by this seat`, { exitCode: 1 });
   if (task.transport !== 'bundle') throw new OrbitError(`task ${taskId} is a v0.1 push task; nothing to resume`, { exitCode: 1 });
   const layout2 = task.layout === 2;
@@ -341,8 +344,8 @@ async function resume({ args, seat, mc, say }) {
   const file = join(dir, 'in.bundle');
   try {
     const bundle = buildBundle(spec, file, say);
-    const { upload } = await mc.call('createUpload', { taskId });
-    const { conf } = await uploadAndConfirm({ mc, taskId, upload, file, say });
+    const { upload } = await mc.call('createUpload', { taskId }).catch((e) => { throw gone(e); });
+    const { conf } = await uploadAndConfirm({ mc, taskId, upload, file, say }).catch((e) => { throw gone(e); });
     const result = { orbiterId: task.assignedSeatId, title: task.title, stationId: task.stationId, spaceId: conf.task?.spaceId ?? task.spaceId ?? null, taskId, workBranch: task.workBranch, ...(layout2 && { layout: 2, baseBranch, line: task.project?.line ?? 'main' }), state: conf.task?.state ?? 'ready', resumed: true, bundle: bundleOf(bundle), base: { branch: baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(spec.refs?.fetchWarning && { fetchWarning: spec.refs.fetchWarning }), ...(conf.already && { already: true }), task: conf.task };
     print(result, args);
     return 0;
@@ -770,9 +773,18 @@ export async function ringProgressPart(mc, args) {
   return { ringProgress: true };
 }
 
+/** §91.3 (R39, Uplink 0.22.4, t-10413): only a person's device sends a task. */
+export const SEND_NOT_GROUND = "only a person's device sends a task: this seat is an Orbiter";
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help', 'check', 'ring-progress'], aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
+  // §91.3: a seat that isn't a ground seat (an Orbiter enrolled with a token, M5) is told so before any other check, call, clone
+  // check or bundle: a new send, --to-repo, --formation and --resume alike. A file with no `kind` is a ground seat (isGroundSeat);
+  // a device with no seat file (or one that can't be read) is answered as before, its usage errors included.
+  let local = null;
+  try { local = readSeat(); } catch { local = null; }
+  if (local && !isGroundSeat(local)) throw new OrbitError(SEND_NOT_GROUND, { code: 'not_ground_seat', exitCode: 1 });
   const say = (m) => { if (!args.json) console.log(m); };
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
   if (args.space !== undefined && args.resume) throw new OrbitError('--space is for a new send: a resumed task keeps the station it was sent to', { exitCode: 2 });

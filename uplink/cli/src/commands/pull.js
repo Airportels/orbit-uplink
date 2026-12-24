@@ -26,11 +26,15 @@
 // t-1851 (V928): a repo run's result is the run at its wrap-up's formation.landHead (the head its steps ended on), never the branch as
 // it stands now: the branch into FETCH_HEAD only, landHead fetched by its sha when the branch moved on or is gone, orbit/<taskId> moved
 // to landHead as above. A result with no landHead (a run sent before 0.21.15, a changes round's) is pulled as before, and says so.
+// §90.6 (Uplink 0.22.4, t-10255): a 404 `not_found` for the task (getTask's, exit 2, and getResultDownload's, exit 1, as before; not
+// http_404, nor the session resolver's) is "There's no task t-N you can open: it isn't there, or it isn't yours. If it's a Formation
+// run's result, open the run in the Console.": a crewmate's task and a run's result read alike to a seat that may not open them. A
+// 403 keeps its hint.
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat } from '../store.js';
-import { seatClient } from '../mc.js';
+import { seatClient, isTaskNotFound, noTaskError, RUN_RESULT_LINE } from '../mc.js';
 import { OrbitError, McError } from '../errors.js';
 import { pullFullFromBundle, pullSnapshotFromBundle, pullSubjectFromBundle, bundleIsForeign, tmpDir } from '../factory.js';
 import { getBundle } from '../bundle.js';
@@ -264,8 +268,9 @@ export async function run(argv) {
   } catch (e) {
     // §56.9 R19: a refused read says so; a run's result can still be seen and accepted in the Console and on the Desk
     if (e instanceof McError && [403, 404].includes(e.status)) {
-      e.hint = `${e.hint ? `${e.hint}; ` : ''}if it is a Formation run's result, open the run's page in the Console (Formations) and accept it on the Desk`;
       e.exitCode = 2; // t-1837 (R19 NIT-1): a refused read is the caller's to fix, as every refusal here is
+      if (isTaskNotFound(e)) throw noTaskError(e, taskId, { also: RUN_RESULT_LINE }); // §90.6 (t-10255): the task's own 404, exit 2 as before
+      e.hint = `${e.hint ? `${e.hint}; ` : ''}if it is a Formation run's result, open the run's page in the Console (Formations) and accept it on the Desk`;
     }
     throw e;
   }
@@ -290,7 +295,7 @@ export async function run(argv) {
     } catch (e) {
       const code = onConflict(e, 'pull', argv, { json: args.json });
       if (code !== null) return code;
-      throw hinted(e, taskId);
+      throw hinted(noTaskError(e, taskId, { also: RUN_RESULT_LINE }), taskId); // §90.6: getResultDownload's 404 for the task (90.4), exit 1 as before
     }
     say(`out.bundle: ${got.bytes} bytes (refs/heads/work = ${task.workBranch})`);
     let out;

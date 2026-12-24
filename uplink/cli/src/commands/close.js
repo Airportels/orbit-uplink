@@ -13,9 +13,11 @@
 // Only from the sending session: another session on this Mac gets conflict 2's question and the two commands (act as the sending
 // session with --as-owner, or take the task over with --take-over); any other seat (the same person's other devices too) is 409
 // formation_task, in words that say where it can be accepted; a result that isn't delivered (a changes round on it) is invalid_move.
+// §90.6 (Uplink 0.22.4, t-10255): a 404 `not_found` for the task, from getTask or closeTask (not http_404, nor the session resolver's),
+// is "There's no task t-N you can open: it isn't there, or it isn't yours.", exit 1 as before; a 403 keeps its hint.
 import { parseArgs } from '../args.js';
 import { requireSeat } from '../store.js';
-import { seatClient } from '../mc.js';
+import { seatClient, isTaskNotFound, noTaskError } from '../mc.js';
 import { OrbitError, McError, wordsOf } from '../errors.js';
 import { ownerFlags, onConflict } from '../session.js';
 
@@ -48,7 +50,8 @@ export async function run(argv) {
   const flags = ownerFlags(args);
   const seat = requireSeat();
   const mc = seatClient(seat);
-  const { task } = await mc.call('getTask', { taskId }); // for the hints and the --pr note; closeTask itself checks the creator and the state
+  // for the hints and the --pr note; closeTask itself checks the creator and the state. §90.6: the task's 404 in its words
+  const { task } = await mc.call('getTask', { taskId }).catch((e) => { throw noTaskError(e, taskId); });
   const say = (m) => { if (!args.json) console.log(m); };
   const body = { taskId };
   if (args.pr && args.pr !== true) {
@@ -65,7 +68,7 @@ export async function run(argv) {
   } catch (e) {
     const code = onConflict(e, 'close', argv, { json: args.json });
     if (code !== null) return code;
-    const words = formationWords(e, taskId, task);
+    const words = formationWords(e, taskId, task) ?? (isTaskNotFound(e) ? noTaskError(e, taskId) : null); // §90.6 (90.4: closeTask's 404)
     if (words) throw words;
     if (e instanceof McError && wordsOf(HINTS(taskId, task), e.code)) e.hint = wordsOf(HINTS(taskId, task), e.code);
     throw e;

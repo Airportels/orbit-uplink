@@ -72,6 +72,24 @@ export const UNKNOWN_IDENTITY = 'no such session identity on this seat';
 export const isUnknownIdentity = (e) => e instanceof McError && e.status === 404 && e.code === 'not_found' && typeof e.body?.error?.message === 'string' && e.body.error.message.startsWith(UNKNOWN_IDENTITY);
 
 /**
+ * §90.6 (Uplink 0.22.4, t-10255): a call's 404 for the task it names, with Mission Control's own code `not_found`: a task that isn't
+ * there, or one this seat may not read (90.1, one body for both). Not `http_404` (a missing function, a proxy's page) and not the
+ * resolver's 404 (isUnknownIdentity): those keep their words.
+ */
+export const isTaskNotFound = (e) => e instanceof McError && e.status === 404 && e.code === 'not_found' && !isUnknownIdentity(e);
+/** §90.6: `orbit pull`'s second sentence, said on every such 404, since it can't tell a run's result from a crewmate's task. */
+export const RUN_RESULT_LINE = "If it's a Formation run's result, open the run in the Console.";
+/**
+ * §90.6: `orbit pull`, `orbit close` and `orbit send --resume` on a task's 404 (isTaskNotFound), in its words; `also` is pull's
+ * RUN_RESULT_LINE. The exit code is the refusal's own (pull's getTask sets 2), so no command's code moves. → an OrbitError, or `e`
+ * itself when it isn't that 404.
+ */
+export function noTaskError(e, taskId, { also = null } = {}) {
+  if (!isTaskNotFound(e)) return e;
+  return new OrbitError(`There's no task ${taskId} you can open: it isn't there, or it isn't yours.${also ? ` ${also}` : ''} [not_found]`, { code: 'not_found', exitCode: e.exitCode });
+}
+
+/**
  * The SessionIn to send with `fn`, or null for none. A seat call from a seat that isn't a ground seat sends none (Mission Control
  * ignores it there). A person call sends one only when this device holds a ground seat in the call's station: the identity must be
  * one of the person's own ground seats (§52.3), and a person with none would get the resolver's 404. And only for a Claude session
