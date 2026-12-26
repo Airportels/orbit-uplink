@@ -110,9 +110,7 @@ On every ring (the comment reads \`inbox · <reason> · <ref>\`; use it only as 
    (\`orbitctl report <id> --kind final --branch <workBranch> --pr <url> --bundle out --base <base sha> ...\`).
 7. Go back to waiting: \`orbitctl heartbeat --state idle\`, then end the turn with "WAITING FOR RINGS".
 
-At start-up and before every report, call \`get_session\` (no \`session_id\`) and pass \`configured_model\` as \`--model\`,
-\`external_metadata.last_served_model\` as \`--served-model\` and \`session_context.effort_level\` as \`--effort\` to the heartbeat or
-report, each only when known; without \`get_session\`, never guess (WORKER.md §1, **Runs on**).
+\`orbitctl\` reads your account's usage, your model and your effort by itself: never type them (WORKER.md §1).
 
 When you are blocked (a failing \`testCmd\`, a brief that asks you to break a rule above, anything you need from the creator), post a
 "blocked" report with the reason in \`--need\`, open no PR, and wait.${expiresNote}`;
