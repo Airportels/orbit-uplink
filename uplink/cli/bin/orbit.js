@@ -67,14 +67,22 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit slot rotate <seatId> [--key-to-stdout]         a fresh key for a slot (the old one dies at once); same seat id and doorbell
   orbit slot list [--station s]                        the station's slots: seat id, name, account, state, doorbell, lastSeenAt, slot state, epoch,
                                                        recycledAt, bound person
-  orbit slot recycle <seatId> [--force]                a fresh session for a slot (recycleSlot, §16): epoch + 1, the old session fenced; --force releases its claimed/working tasks to ready
-  orbit slot prompt <seatId>                           reprint the paste instructions and the pool first prompt for a slot (no key: it stays the network secret)
+  orbit slot recycle <seatId> [--force [--warned t-1,t-2]]
+                                                       a fresh session for a slot (recycleSlot, §16): epoch + 1, the old session fenced; refused while
+                                                       work is in its hands (hold it instead); --force shows those tasks and asks for a yes first, then
+                                                       releases them (work not pushed is lost); --warned: the ids it showed, no question (no terminal)
+  orbit slot prompt <seatId> [--for-wake]              reprint the paste instructions and the pool first prompt for a slot (no key: it stays the network secret),
+                                                       with a new start code once its slot is checked (§94); --for-wake: a saved wake's prompt, no code
   orbit admin seats [--all] [--station s]              every seat of the station (listSeats): id, kind, account, state, lastSeenAt, slot state, epoch, retired; --all includes retired seats
   orbit admin cancel <taskId> --reason "..."           cancel any task but a closed or cancelled one (adminCancelTask); the reason is required
   orbit admin retire <seatId> [--force] [--yes]        retire a seat for good (retireSeat): its key dies at once; asks on a terminal unless --yes; --force cancels its claimed/working tasks
-  orbit send <orbiterId> --title "..." [--brief-file f] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot])
-             [--space <id>] [--ring-progress]          build in.bundle, create the task, upload, confirm (the orbiter is rung);
+  orbit send <orbiterId> --title "..." [--brief-file f] [--continue <taskId> | --repo <path> --project <name> [--mode full|snapshot]]
+             [--space <id>] [--secret | --only <handles> | --share <handles>] [--ring-progress]
+                                                       build in.bundle, create the task, upload, confirm (the orbiter is rung);
+                                                       without --repo a no-repo task, which starts empty (--subject is a label only);
+                                                       --continue <taskId>: go on from that finished task's files (Mission Control 0.25.0);
                                                        --space <id>: the station (a space) the task lives in (orbit send --help);
+                                                       --secret, --only, --share: who can read it (Mission Control 0.25.0);
                                                        --ring-progress: its progress reports ring this session too (watch, never poll)
   orbit stations [--json]                              the stations (spaces) you are in: id, name, kind, open tasks
   orbit orbiters [--station s] [--json]                the Orbiters you hold: id, name, state, pool, current task; orbit send takes these
@@ -111,9 +119,10 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit clear <itemId>                                 clear one of my items (clearItem, §20): an action, wake, alert or fyi
   orbit pull <taskId> [--repo <path>] [--out <dir>] [--as-owner | --take-over]
                                                        bring the work home from out.bundle (a repo task from GitHub; a Formation
-                                                       run's result: the run's branch, read-only)
+                                                       run's result: the run's branch, read-only). Your own tasks only: another
+                                                       person's is read with orbit task show
   orbit close <taskId> [--pr <n>] [--force] [--as-owner | --take-over]
-                                                       close a task I created (Mission Control merges a subject's factory PR server-side)
+                                                       close a task I created (Mission Control merges a no-repo task's factory PR server-side)
                                                        On a task another session identity of this device owns, answer, pull and close ask
                                                        first (exit 3): --as-owner acts as that identity here, --take-over moves the task here
   orbit steer <taskId> "<words>" | --body-file <f> [--as-owner | --take-over]
@@ -138,6 +147,11 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
   orbit task start --title "…" [--space <spaceId>]     a ground session's work as ground tasks (§70): one per request; report / done post
   orbit task report --did "…" [--state] [--need] [--next]   on the open task, with this session's spend; current prints it
   orbit task done --did "…" | orbit task current
+  orbit task list (--space <id> | --shared) [--states a,b] [--limit n] [--cursor c]   a space's tasks, or those shared with you
+                                                       (Mission Control 0.25.0); a task you can't read shows as "Secret task" or "Private task"
+  orbit task show <taskId>                             one task as this device reads it: its brief, newest report, notes
+  orbit task reading <taskId | runId> (--default | --share <handles> | --only <handles> | --secret)
+                                                       who may read a task or run you sent (Mission Control 0.25.0)
   orbit update                                         update Uplink now
   orbit heartbeat [--state s] [--doorbell <pr>]        seat heartbeat; orbiters register their doorbell with it
   orbit --version [--check-deps]                       the version; --check-deps exits 1 when the CLI can't load its dependencies

@@ -1,10 +1,12 @@
-// orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name>
-//            [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/] [--install-cmd c] [--test-cmd c])
-//            [--space <spaceId>] [--review-by x] [--json]
+// orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] [--subject <label> | --continue <taskId> [--no-bring-files] | --repo <path>
+//            --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/] [--install-cmd c] [--test-cmd c])
+//            [--space <spaceId>] [--secret | --only <handles> | --share <handles>] [--review-by x] [--json]
 // orbit send --resume <taskId> [--repo <path>] [--json]
-// orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--result here|desk] [--json]
+// orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--result here|desk]
+//            [--secret | --only <handles> | --share <handles>] [--json]
 // orbit send --formation <name> [--repo owner/name] [--space <spaceId>] [--result here|desk] --check [--json]
-// orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <spaceId>] [--json]
+// orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] [--continue <taskId> [--no-bring-files]] --title "…"
+//            [--brief-file f | --brief "…"] [--space <spaceId>] [--secret | --only <handles> | --share <handles>] [--json]
 // orbit send --help
 // §32.1 line 9 (v0.12.0, the manager's R1): `--space <spaceId>` names the station (a space, §25) the task lives in: createTask takes
 // `spaceId` (§25.3), and without it Mission Control files the task in the sender's personal space. Its refusals read: 404 "you
@@ -58,11 +60,54 @@
 // (FORMATION_WORDS).
 // §90.6 (Uplink 0.22.4, t-10255): `--resume` on a 404 `not_found` for the task (getTask, createUpload, confirmUpload; not http_404, nor
 // the session resolver's) says "There's no task t-N you can open: it isn't there, or it isn't yours.", exit 1 as before.
+// §93.15, §96.3, §96.4, §96.8 (Uplink 0.23.0, Mission Control 0.25.0, t-14353; R42 2.3):
+// - `--secret | --only <handles> | --share <handles>`, one of the three (a comma list of handles, `@` optional), on a new send, --to-repo
+//   and --formation, never with --resume (exit 2): createTask's `reading` and `readers` (93.5) at the top level, beside the title.
+//   --secret is "named"; --only "named" with names; --share "space" with names. --secret takes no value (it is one of run's booleans:
+//   a flag that isn't takes the next word, args.js), and --no-secret is no flag: only `=== true` counts. --only or --share with no
+//   value is exit 2. The answer must hold `readableBy.reading` as sent (t-15023): while Mission Control deploys, whoami can say 0.25.0
+//   while an older createTask ignores `reading`, so without it the send stops: exit 1, mc_too_old, "<id> was made without <flag>: this
+//   station's Mission Control ignored it, so other people may read it", before --continue's check and before any upload. The send takes
+//   such a task back itself (V1767, V1774, t-15469; takenBack): setTaskState { to: "cancelled" }, once, as the seat that made it, and the
+//   same when the earlier task's files weren't taken (96.8), or no repo (60.8), base (24) or upload (14) is named. When that is refused
+//   (a 4xx), or its answer has another state, the hint says that the task still stands (V1794); when no answer came, or none that can be
+//   read, that it may still stand (V1813). Both name Cancel on the task's page in the Console, with its address. A run isn't taken back:
+//   its page in the Console, then `orbit task reading <runId>`.
+//   --json stops the same way.
+// - `--continue <taskId>` (96.4), on a no-repo send and a --to-repo send: createTask's `continues`. Not with --repo (that names
+//   the code: --after), --after, --formation or --resume (exit 2). The answer must hold `continues`: an older createTask
+//   ignores the key, so without it the send stops (mc_too_old) and uploads nothing.
+// - `--no-bring-files` (96.4, R56), beside --continue only: createTask's `bringFiles: false`, so the files sent with the earlier task
+//   stay behind; its folder comes along all the same. It takes no value. Without the flag the key isn't sent: they come along. When
+//   they are too many for one task (400 too_many_files with details.brought), the hint names the flag.
+// - With one of these four, Mission Control's version is read first (whoami, once, with --ring-progress's own read), after the usage
+//   checks and before the pick and the bundle: below 0.25.0 "<flag> needs Mission Control 0.25.0 or later (this station runs
+//   <version>): nothing was sent", exit 2, mc_too_old. A whoami that fails ends the send with its own exit: only a version that was
+//   read is too old. A send with none of them asks nothing more.
+// - `--subject` is optional and a label only (96.3): with no --repo, --to-repo or --formation the send is a no-repo task, with or
+//   without it, and the body has no `subject` when none was given (an older Mission Control's missing_subject gets a hint). The
+//   root commit of a no-repo task's in.bundle names nothing (factory.js). --project, --line, --mode, --after or --touches without
+//   --repo stay usage errors; --repo or --subject with no value too.
+// - A flag that `orbit send` doesn't know, in any capitals, or a second loose word is exit 2 before any call, on every way and with
+//   --resume (V1767, t-15469; knownInput): passed over, `--Secret` or `--secrte` would send the task open, and `--only ann, bob`
+//   would drop bob. args.js still takes any flag, for every other command.
+// - So is a value that would eat a flag (V1794, t-15579; typedInput): `--review-by -secret`, with any dash, sent the task open.
+//   `--flag=-value` passes, and a value with a plain space after its first dash, as a list has (V1813). And --secret, --no-secret, --only
+//   or --share twice or against each other: "say once who may read it" (args.js keeps the last of two, so `--only ann --only bob`
+//   dropped ann).
+// - So are (V1813, t-15706): a lone `-` (no way of a send reads standard input: the whole brief was "-"); one of those four right behind a
+//   space that isn't the plain one, or a character that prints nothing, in the same word (a no-break space: the flag became text and the
+//   task went open); and with --resume any of the four in any form (`--secret=true` was dropped without a word) and any loose word.
+// - Every way's createTask gets 60 s, the function's own limit, and when its own answer never came (a timeout, a cut connection, an
+//   answer that can't be read, a 5xx) the send says that the task, or the run, may be there and where to look, and with a reading flag to
+//   look who may read it (104.7, V1794, t-15579; createWith). It never sends again by itself. A refusal keeps its words.
+// - Every send prints `readableBy.words` when the answer has it, and --json carries `readableBy` (and `continues`, with base.sha
+//   its base). A createTask 404 that names `details.taskId` is that task's, never the station's (spaceRefusal).
 import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readPerson, readSeat, isGroundSeat } from '../store.js';
-import { seatClient, personClient, noTaskError } from '../mc.js';
+import { seatClient, personClient, noTaskError, consoleTaskUrl } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { OrbitError, McError, workTargetHint, wordsOf } from '../errors.js';
 import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
@@ -73,15 +118,29 @@ import { completeSeat } from './seat.js';
 import { atLeast } from './inbox.js';
 import { ownName } from '../session.js';
 
-const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] [--ring-progress] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
-const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--result here|desk] [--check] [--json]';
-export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject <name> | --repo <path> --project <name>) [options]
+const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] [--subject <label>] [--continue <taskId> [--no-bring-files] | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]] [--space <id>] [--secret | --only <handles> | --share <handles>] [--ring-progress] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
+const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--result here|desk] [--secret | --only <handles> | --share <handles>] [--check] [--json]';
+export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" [--continue <taskId> [--no-bring-files] | --repo <path> --project <name>] [options]
        orbit send --resume <taskId> [--repo <path>]
        orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>] [--result here|desk] [--check]
 
   --title "…"           the task's title (≤ 120 characters)
   --brief-file <f>      the brief, from a file (or --brief "…"; default: the title)
-  --subject <name>      a no-repo task: its result lands in the factory under the subject
+                        Without --repo, --to-repo or --formation it is a no-repo task (research, writing, a plan): no code
+                        goes along, it starts empty, and its files come back under tasks/<taskId>/
+                        For a value that starts with a dash and no space after it (this or any other), write --brief=…
+                        A lone - is refused: orbit send reads no standard input
+  --subject <label>     a label only: it joins no tasks, and the task still starts empty (Mission Control 0.25.0)
+  --continue <taskId>   go on from a delivered or closed task you can read: its folder (and the ones it carried) comes along
+                        in tasks/<taskId>/ (Mission Control 0.25.0). With --to-repo too; not with --repo, --after or --formation
+                        (for a repo's code, stack with --after). The files that were sent with that task come along too
+  --no-bring-files      with --continue: leave the files that were sent with that task behind; its folder still comes along
+  --secret              only you can read the task; others see "Secret task", its state, its Orbiter and that you sent it
+  --only <handles>      only you and these people (a comma list, like kai,mo) can read it
+  --share <handles>     whoever may read it in its station, and these people too
+                        One of the three, with an Orbiter, --to-repo or --formation; not with --resume (Mission Control
+                        0.25.0: an older one is refused before anything is sent). Without one, a task in your own station
+                        is yours alone, and one in a team's station is its people's (and whoever may see all the work)
   --repo <path>         an own-repo task: the repo it works on (with --project <name>)
   --project <name>      the project's name in the station
   --mode full|snapshot  how the repo's history travels (default: the pre-push check decides)
@@ -89,16 +148,18 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --after <taskId>      stack on one of your own tasks in the same project (§24.5)
   --touches a/,b/       the folders the task writes (default: the whole repo)
   --space <id>          the station (a space) the task lives in (default: your own; see orbit stations)
-  --install-cmd <c>, --test-cmd <c>, --review-by <x>
+  --install-cmd <c>, --test-cmd <c>
+  --review-by <x>       who reviews it. A handle there doesn't let them read the task: --share or --only does
   --resume <taskId>     finish an interrupted send
   --to-repo [Owner/name] send the work to the Orbiter's attached repo instead of the Factory (Mission Control 0.21.7):
                         no Owner/name lets the Orbiter's setting pick. Nothing is built or uploaded: the Orbiter starts from
                         the repo on GitHub, so push your work first. With --after <taskId> (your repo task on the same repo)
-                        or --line <branch> (the branch to start from); no --subject, --repo, --project, --touches or --mode
+                        or --line <branch> (the branch to start from), or --continue <taskId> (its report's folder comes
+                        along); no --subject, --repo, --project, --touches or --mode
   --formation <name>    send to a Formation (a team of Orbiters, Mission Control 0.20.0) instead of an Orbiter: its
-                        orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --project,
-                        --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd; --repo is then one of
-                        the Formation's repos, as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.
+                        orchestrator takes the work in and runs the Formation's map. No Orbiter id, --subject, --continue,
+                        --no-bring-files, --project, --mode, --after, --touches, --line, --review-by, --install-cmd or --test-cmd;
+                        --repo is then one of the Formation's repos, as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.
                         Nothing is built or uploaded. The run's gates and questions come to your inbox; a run's result comes
                         to your Desk, and to this session when the Formation (or --result here) says so (a ring, and orbit
                         inbox lists it: orbit pull <taskId> brings the work home; accept it on the Desk, or with orbit close
@@ -111,17 +172,20 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" (--subject
   --ring-progress       ring this session on the Orbiter's progress reports too, not only on its final or blocked one
                         (Mission Control 0.22.1; at most one progress ring every 5 minutes). To follow progress, send with it
                         and arm orbit watch; never poll orbit inbox. Not with --formation or --resume
-  --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run)
+  --json                one JSON line: the task, its branches, its spaceId and the bundle (with --formation: the run), and
+                        readableBy (who can read it) and continues when Mission Control answers them
 
   The Orbiter is checked before anything is built: one you hold (orbit orbiters), the station's own, or the web default.
 `;
 const s12 = (sha) => String(sha).slice(0, 12);
 
-/** in.bundle for a spec: { kind: "norepo", subject: { name } } or { kind: "ownrepo", project: { name, mode }, repoPath, refs? }. */
+/** The first line of a no-repo send (96.3): no code goes along. */
+export const NO_REPO_LINE = (b) => `a no-repo task: no code goes along; in.bundle holds one root commit (README.md, ${s12(b.sha)}, ${b.size} bytes)`;
+/** in.bundle for a spec: { kind: "norepo" } or { kind: "ownrepo", project: { name, mode }, repoPath, refs? }. */
 function buildBundle(spec, out, say) {
   if (spec.kind === 'norepo') {
-    const b = makeSubjectBundle({ name: spec.subject.name, out });
-    say(`subject ${spec.subject.name}: in.bundle holds one root commit (README.md, ${s12(b.sha)}, ${b.size} bytes)`);
+    const b = makeSubjectBundle({ out }); // 96.3 (t-14353): the root commit names nothing
+    say(NO_REPO_LINE(b));
     return b;
   }
   const b = makeRepoBundle({ repoPath: spec.repoPath, mode: spec.project.mode, name: spec.project.name, out, refs: spec.refs ?? null });
@@ -135,13 +199,13 @@ function buildBundle(spec, out, say) {
   return b;
 }
 
-/** --line, the pre-push check and §24.3's refs for an own-repo send → { mode, refs }. */
-function ownRepoRefs({ root, args, say, line = null, mode: given = null, resumed = false }) {
+/** --line, the pre-push check and §24.3's refs for an own-repo send → { mode, refs }. `resumed`: the task that a resume goes on with. */
+function ownRepoRefs({ root, args, say, line = null, mode: given = null, resumed = null }) {
   const check = prePushCheck(root, 'HEAD');
   const mode = given ?? (args.mode && args.mode !== true ? String(args.mode) : check.mode);
   if (!['full', 'snapshot'].includes(mode)) throw new OrbitError('--mode must be full or snapshot', { exitCode: 2 });
   if (mode === 'full' && check.mode === 'snapshot') {
-    if (resumed) throw new OrbitError(`this task was sent in full mode, but the repo now fails the pre-push check (${check.reasons.join('; ')})`, { exitCode: 2, hint: 'cancel it and send again (it then goes in snapshot mode)' });
+    if (resumed) throw new OrbitError(`this task was sent in full mode, but the repo now fails the pre-push check (${check.reasons.join('; ')})`, { exitCode: 2, hint: `${CANCEL_ON_PAGE(resumed)}. Then send again: it goes in snapshot mode` });
     throw new OrbitError(`--mode full refused: ${check.reasons.join('; ')}`, { exitCode: 2, hint: 'use --mode snapshot (or leave --mode out)' });
   }
   if (check.mode === 'snapshot' && mode === 'snapshot' && !args.mode && !given) say(`pre-push check: switching to snapshot mode (${check.reasons.join('; ')})`);
@@ -165,7 +229,9 @@ function print(result, args) {
   if (args.json) { const { task, ...rest } = result; console.log(JSON.stringify({ ...rest, ...(task?.after && { after: task.after }) })); return; }
   console.log(`task ${result.taskId} ${result.resumed ? 'resumed and ' : ''}sent to ${result.orbiterId}: "${result.title}"`);
   if (result.spaceId) console.log(`station (space): ${result.spaceId}`);
+  if (wordsLine(result.readableBy)) console.log(wordsLine(result.readableBy)); // §93.15
   console.log(`bundle: ${result.bundle.mode}, ${result.bundle.size} bytes, tip ${s12(result.bundle.tip)}${result.bundle.start && result.bundle.start !== result.bundle.tip ? `, start ${s12(result.bundle.start)}` : ''} (confirmed; the orbiter lands it on ${result.base.branch})`);
+  if (result.continues) console.log(continuesLine(result.continues)); // §96.4
   if (result.layout === 2) {
     console.log(`baseBranch: ${result.baseBranch}`);
     console.log(`line: ${result.line}`);
@@ -181,6 +247,7 @@ function print(result, args) {
 /** §25.3's refusals of `--space` (§32.1 line 9), in words: → an OrbitError, or null when `e` isn't one of them. */
 function spaceRefusal(e, { space, after }) {
   if (!(e instanceof McError) || !space) return null;
+  if (e.code === 'not_found' && typeof e.details?.taskId === 'string') return null; // §96.5 (t-14353): a task's 404 (--continue's), never the station's
   const words = wordsOf({
     not_found: [`you aren't in that station: ${space} isn't a station (a space) of yours`, 'see orbit stations for the ones you are in'],
     station_archived: [`that station is archived: ${space} takes no new tasks`, 'send it to another station (orbit stations), or leave --space out for your own'],
@@ -246,10 +313,14 @@ async function checkPick({ seat, orbiterId, space, say }) {
 
 /** createTask's §24 refusals, with what to do next (the codes and details are Mission Control's, §24.2, 24.5, 24.6); §41's pick
  *  refusals as one line in Mission Control's words, as the check prints them. */
-function withSendHints(e, { after, space, orbiterId }) {
+function withSendHints(e, { after, space, orbiterId, cont, noSubject = false }) {
+  const earlier = continuesRefusal(e, cont); // §96.5, §96.7: before the station's words (the 404 names the earlier task)
+  if (earlier) return earlier;
   const words = spaceRefusal(e, { space, after });
   if (words) return words;
   if (!(e instanceof McError)) return e;
+  if (readersHint(e)) { e.hint = readersHint(e); return e; } // §93.8
+  if (noSubject && isMissingSubject(e)) { e.hint = MISSING_SUBJECT_HINT; return e; } // §96.3: an older Mission Control
   if (wordsOf(PICK_WORDS, e.code)) { // §41 G8: Mission Control's message as it came, without the `createTask:` prefix and the HTTP status
     const message = typeof e.body === 'object' && typeof e.body?.error?.message === 'string' ? e.body.error.message : e.message;
     return new OrbitError(`${message} [${e.code}]`, { code: e.code, exitCode: 1, hint: wordsOf(PICK_WORDS, e.code)[1] });
@@ -257,13 +328,17 @@ function withSendHints(e, { after, space, orbiterId }) {
   const d = (e.body && typeof e.body === 'object' ? e.body.error?.details : null) ?? {};
   const ids = Array.isArray(d.taskIds) ? d.taskIds : [];
   switch (e.code) {
+    case 'too_many_files': if (cont && Number.isInteger(d.brought)) e.hint = NO_BRING_HINT(cont); break; // §96.4: the files that came along with --continue
     case 'folder_busy':
       e.hint = `your busy task${ids.length === 1 ? '' : 's'} ${ids.join(', ')} write${ids.length === 1 ? 's' : ''} the same folders on this line. Stack on one with --after <id> (${ids.join(' or ')}), or narrow --touches to folders ${ids.length === 1 ? 'it does' : 'they do'} not write`;
       break;
     case 'repo_registered': e.hint = `this repo is the station's project "${d.project}": send with --project ${d.project}`; break;
     case 'project_taken': e.hint = `"${d.project}" already names another repo (or a no-repo subject) in this station: pick another --project`; break;
     case 'line_clash': e.hint = `line "${d.line}" of this project already comes from another branch of the repo: send from that branch, or name another with --line`; break;
-    case 'orbiter_too_old': e.hint = 'that orbiter runs an Uplink below 0.10.0 and cannot take a task on a shared base: it updates at its next session start; send to another orbiter meanwhile'; break;
+    case 'orbiter_too_old':
+      if (broughtTooOld(e, cont)) e.hint = NO_BRING_HINT(cont); // §101.4: only the files that came along ask for 0.22.5
+      else e.hint = 'that orbiter runs an Uplink below 0.10.0 and cannot take a task on a shared base: it updates at its next session start; send to another orbiter meanwhile';
+      break;
     case 'bad_after': e.hint = '--after names one of your own full-mode own-repo tasks in the same project, not cancelled'; break;
     case 'not_found': if (after) e.hint = `--after ${after}: no such task of yours`; break;
     case 'bad_touches': e.hint = 'one comma-separated value of folder prefixes relative to the repo root, each ending in /, like --touches console/,docs/'; break;
@@ -273,12 +348,188 @@ function withSendHints(e, { after, space, orbiterId }) {
   return e;
 }
 
+// ── §93.15, §96 (Uplink 0.23.0, Mission Control 0.25.0, t-14353): who may read it, --continue, the subject a label ──
+export const S93_MIN_CONTRACT = '0.25.0';
+/** 93.15's refusal below 0.25.0, naming the flags given: "--secret needs Mission Control 0.25.0 or later (this station runs 0.24.10): nothing was sent". */
+export const S93_WORDS = (flags, contract) => `${listWords(flags)} ${flags.length === 1 ? 'needs' : 'need'} Mission Control ${S93_MIN_CONTRACT} or later (this station runs ${contract ?? 'one that names no contract'}): nothing was sent`;
+/** 96.3: --subject with no --continue. */
+export const SUBJECT_LABEL_LINE = '--subject is a label only: this task starts empty. To go on from an earlier task, use --continue <taskId>.';
+/** 96.3: an older Mission Control's refusal of a no-repo send with no subject. */
+export const MISSING_SUBJECT_HINT = `this station's Mission Control runs a contract below ${S93_MIN_CONTRACT}, where a no-repo task needs a subject: send again with --subject <name>`;
+const isMissingSubject = (e) => e instanceof McError && e.status === 400 && (e.code === 'missing_subject' || (e.code === 'bad_request' && /subject/i.test(e.message)));
+/** 96.4, 104.7: a send's createTask gets the function's own limit, not the client's 15 s (with --continue it makes about nine calls to GitHub). */
+export const SEND_MS = Number(process.env.ORBIT_TEST_CONTINUE_MS) > 0 ? Number(process.env.ORBIT_TEST_CONTINUE_MS) : 60_000;
+/** 104.7, 93.15 (V1794): a send whose own answer never came (`how`): what may be there, and where to look. `orbit inbox` doesn't list a
+ *  run that asks for nothing yet, so a run's words name `orbit runs`. `reading`: with one of 93.15's flags, whose task may be open. */
+export const NO_ANSWER_WORDS = (how, { run = false, reading = false } = {}) => `${how}: the ${run ? 'run' : 'task'} may be there: look in ${run ? 'orbit runs' : 'orbit inbox'} before you send again${reading ? ', and look who may read it' : ''}`;
+export const READERS_MAX = 20;
+/** readableBy.words (93.5), when the answer has them, else null. */
+export const wordsLine = (rb) => (rb && typeof rb === 'object' && typeof rb.words === 'string' && rb.words.trim() ? rb.words.trim() : null);
+/** 96.4: the line after a send that goes on from an earlier task: "goes on from t-12: its files are in tasks/t-12/", and
+ *  how many of the files sent with it came along (`files`: absent with --no-bring-files, or when it had none). */
+export const continuesLine = (c) => {
+  const brings = Array.isArray(c?.brings) && c.brings.length ? c.brings.filter((x) => typeof x === 'string') : [c?.taskId];
+  const n = Number.isInteger(c?.files) && c.files > 0 ? c.files : 0;
+  return `goes on from ${c?.taskId}: its files are in ${listWords(brings.map((id) => `tasks/${id}/`))}${n ? `, and ${n} ${n === 1 ? 'file' : 'files'} sent with it came along` : ''}`;
+};
+/**
+ * 93.15: `--secret | --only <handles> | --share <handles>` → { flag, part: { reading, readers? } }, or null when none is given. Only
+ * `--secret === true` counts (--no-secret is false); a value after it, two of the three, or --only / --share with no handle are exit 2.
+ */
+export function readingOf(args, usage = USAGE) {
+  const u = (m) => new OrbitError(`${m}\nusage: ${usage}`, { exitCode: 2 });
+  if (args.secret !== undefined && typeof args.secret !== 'boolean') throw u(`--secret takes no value (got ${JSON.stringify(String(args.secret))}): only you can read the task`);
+  const given = [...(args.secret === true ? ['--secret'] : []), ...['only', 'share'].filter((f) => args[f] !== undefined).map((f) => `--${f}`)];
+  if (!given.length) return null;
+  if (given.length > 1) throw u(`give one of --secret, --only and --share, not ${listWords(given)}: --secret is you alone, --only you and the people named, --share the task's station and the people named`);
+  const flag = given[0];
+  if (flag === '--secret') return { flag, part: { reading: 'named' } };
+  const f = flag.slice(2);
+  const raw = args[f] === true ? '' : String(args[f]);
+  const handles = [...new Set(raw.split(',').map((x) => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean))];
+  if (!handles.length) throw u(`${flag} needs the handles of the people who may read it, as one comma list (like kai,mo)`);
+  const bad = handles.filter((x) => !/^[a-z0-9][a-z0-9._-]*$/.test(x));
+  if (bad.length) throw u(`${flag}: ${bad.map((x) => JSON.stringify(x)).join(', ')} ${bad.length === 1 ? "isn't a handle" : "aren't handles"}: give one comma list of handles (like kai,mo)`);
+  if (handles.length > READERS_MAX) throw u(`${flag} names at most ${READERS_MAX} people (it names ${handles.length})`);
+  return { flag, part: { reading: f === 'only' ? 'named' : 'space', readers: handles } };
+}
+/** 96.4: `--continue <taskId>` → the id, or undefined without the flag; no value, or one that isn't a task id, is exit 2. */
+export function continueOf(args, usage = USAGE) {
+  if (args.continue === undefined) return undefined;
+  const v = args.continue === true ? '' : String(args.continue).trim();
+  if (!v) throw new OrbitError(`--continue needs the id of a delivered or closed task you can read, like t-12\nusage: ${usage}`, { exitCode: 2 });
+  if (!/^t-\d+$/.test(v)) throw new OrbitError(`--continue ${v} isn't a task id: give one like t-12\nusage: ${usage}`, { exitCode: 2 });
+  return v;
+}
+/** 96.4 (R56): `--no-bring-files` → true, or false without it; with a value, or without --continue (`cont`), it is exit 2. */
+export function noBringOf(args, cont, usage = USAGE) {
+  const v = args['no-bring-files'];
+  if (v === undefined) return false;
+  if (v !== true) throw new OrbitError(`--no-bring-files takes no value: it leaves the files that were sent with the earlier task behind\nusage: ${usage}`, { exitCode: 2 });
+  if (cont === undefined) throw new OrbitError(`--no-bring-files goes with --continue <taskId>: it leaves the files that were sent with that task behind\nusage: ${usage}`, { exitCode: 2 });
+  return true;
+}
+/** 96.4: createTask's too_many_files when files came along with --continue (details.brought), and its orbiter_too_old for them. */
+export const NO_BRING_HINT = (cont) => `send again with --no-bring-files to leave the files that were sent with ${cont} behind (its folder still comes along)`;
+/** 101.4 step 3: createTask refuses an Orbiter that can't fetch the files that came along with --continue (`cont`): below 0.22.5. */
+const broughtTooOld = (e, cont) => cont !== undefined && e.code === 'orbiter_too_old' && e.body?.error?.details?.needs === '0.22.5';
+/** 96.4's usage refusals beside --after: both say where the task starts. */
+const CONTINUE_AFTER = '--continue and --after both say where the task starts: --continue brings an earlier task\'s files, --after starts from its code (a repo task\'s branch). Give one';
+/**
+ * Mission Control's version, read once (whoami) for the flags that need one: --ring-progress (0.22.1) and 93.15's and 96.4's (0.25.0),
+ * after the usage checks and before the pick and the bundle. A send with none of them asks nothing. A whoami that fails ends the send
+ * with its own exit (t-4131: an unread version isn't an older one); only a version that was read is mc_too_old, exit 2.
+ * → createTask's ringProgress part ({} or { ringProgress: true }).
+ */
+async function contractGate(mc, args, flags) {
+  const ring = args['ring-progress'] === true;
+  if (!ring && !flags.length) return {};
+  let w;
+  try {
+    w = await mc.call('whoami', {});
+  } catch (e) {
+    e.message = `${listWords([...(ring ? ['--ring-progress'] : []), ...flags])}: Mission Control's version couldn't be read, so nothing was sent (${e.message})`;
+    throw e;
+  }
+  const contract = typeof w?.contract === 'string' ? w.contract : null;
+  if (ring && !atLeast(contract, RING_PROGRESS_MIN_CONTRACT)) throw new OrbitError(RING_PROGRESS_WORDS(contract), { code: 'mc_too_old', exitCode: 2 });
+  if (flags.length && !atLeast(contract, S93_MIN_CONTRACT)) throw new OrbitError(S93_WORDS(flags, contract), { code: 'mc_too_old', exitCode: 2 });
+  return ring ? { ringProgress: true } : {};
+}
+/** 96.5, 96.7: --continue's refusals → an OrbitError in Mission Control's words, or null. The earlier task's 404 (details.taskId)
+ *  says so, never "you aren't in that station"; cant_continue prints Mission Control's words. */
+function continuesRefusal(e, cont) {
+  if (!(e instanceof McError) || !cont) return null;
+  const d = e.details ?? {};
+  if (e.status === 404 && e.code === 'not_found' && typeof d.taskId === 'string') {
+    return new OrbitError(`There's no task ${d.taskId} you can open: it isn't there, or it isn't yours to read. [not_found]`, { code: 'not_found', exitCode: 1 });
+  }
+  if (e.code === 'cant_continue') {
+    const m = typeof e.body?.error?.message === 'string' && e.body.error.message ? e.body.error.message : `${d.taskId ?? cont} can't be gone on from (${d.why ?? 'cant_continue'}).`;
+    return new OrbitError(`${m} [cant_continue]`, { code: 'cant_continue', exitCode: 1 });
+  }
+  return null;
+}
+/** 93.8's bad_readers → a hint naming the handles that aren't in the station, else null. */
+function readersHint(e) {
+  if (!(e instanceof McError) || e.code !== 'bad_readers') return null;
+  const hs = Array.isArray(e.details?.handles) ? e.details.handles.filter((x) => typeof x === 'string') : [];
+  return hs.length ? `${listWords(hs.map((x) => `@${x}`))} ${hs.length === 1 ? "isn't" : "aren't"} in this station: name people who are (the Console's People page lists them)` : 'name at most 20 people who are in this station, by their handles';
+}
+/** The answer's fields of 93.5 and 96.4, as a send keeps them for --json. */
+const readingAnswer = (created) => ({ ...(created?.readableBy && typeof created.readableBy === 'object' && { readableBy: created.readableBy }), ...(created?.continues && typeof created.continues === 'object' && { continues: created.continues }) });
+/**
+ * createTask of every way of a send: SEND_MS, once (it never sends again by itself), and 104.7's words when its own answer never came: a
+ * timeout, a cut connection, an answer that can't be read (no JSON, or none of the id that it must hold) or a 5xx. A refusal (4xx) is
+ * thrown as it came, and so is a call that never left this device (mc.js's neverLeft).
+ */
+async function createWith(mc, body, { run = false } = {}) {
+  const lost = (how, code) => new OrbitError(NO_ANSWER_WORDS(how, { run, reading: body.reading !== undefined }), { code, exitCode: 1 });
+  let created;
+  try {
+    created = await mc.call('createTask', body, { timeoutMs: SEND_MS });
+  } catch (e) {
+    if (!(e instanceof McError) || e.neverLeft || (e.status > 0 && e.status < 500)) throw e;
+    if (e.timedOut) throw lost(`Mission Control didn't answer the send within ${Math.round(SEND_MS / 1000)} s`, e.code);
+    if (e.status > 0) throw lost(`Mission Control can't say whether the send went through (${e.message})`, e.code);
+    throw lost(`Mission Control's answer to the send was lost on the way (${e.why})`, e.code);
+  }
+  if (!created?.taskId && !(run && created?.runId)) throw lost("Mission Control's answer to the send can't be read", 'bad_answer');
+  return created;
+}
+/**
+ * §93.15 (t-15023): a send with --secret, --only or --share whose answer doesn't hold readableBy.reading as sent. While Mission Control
+ * deploys, whoami can say 0.25.0 while an older createTask ignores `reading`: then stop, exit 1, mc_too_old. Only the reading is
+ * compared, never the names (Mission Control refuses an unknown one and drops the sender's own). → the error, or null; its hint is the
+ * caller's (takenBack for a task, the run's own words for a run).
+ */
+function readingNotTaken(id, reading, created) {
+  if (!reading) return null;
+  const by = created?.readableBy;
+  if (by && typeof by === 'object' && by.reading === reading.part.reading) return null;
+  return new OrbitError(`${id} was made without ${reading.flag}: this station's Mission Control ignored it, so other people may read it`, { code: 'mc_too_old', exitCode: 1 });
+}
+/** The reading flag as given again, for `orbit task reading <id> …`: --secret, or --only / --share with the handles. */
+const readingFlag = (reading) => `${reading.flag}${reading.part.readers ? ` ${reading.part.readers.join(',')}` : ''}`;
+/** 96.8: an answer without `continues` (an older createTask ignores the key). */
+const withoutFiles = (taskId, cont) => new OrbitError(`${taskId} was made without ${cont}'s files: this station's Mission Control ignored --continue (it runs a contract below ${S93_MIN_CONTRACT})`, { code: 'mc_too_old' });
+/** What a send says once it has taken its own task back. */
+export const TAKEN_BACK = 'it was cancelled at once; send again once Mission Control has finished updating';
+/** With a reading that wasn't taken, on a task that was ready: an Orbiter may have read it in between. */
+export const TAKEN_BACK_READ = 'It was ready before that, so its Orbiter may have read it';
+/** Cancel in the Console, which shows it only to the owner and admins, with the task's address (`orbit cancel` takes a blocked task alone). */
+export const CANCEL_ON_PAGE = (taskId) => `Use Cancel on the task's page in the Console, ${consoleTaskUrl(taskId)}: it shows there only to the owner and admins, so ask one of them if you don't see it`;
+/** The cancel was refused (a 4xx), or its answer has another state (V1794): the task is there. */
+export const STILL_STANDS = (taskId, why) => `${taskId} still stands: its cancel failed (${why}). ${CANCEL_ON_PAGE(taskId)}`;
+/** V1813 (t-15706): the cancel's own answer never came, or is no answer: the task may be cancelled all the same. */
+export const MAY_STAND = (taskId, why) => `${taskId} may still stand: its cancel wasn't confirmed (${why}). ${CANCEL_ON_PAGE(taskId)}`;
+/**
+ * §93.15 (V1767, V1774; t-15469): a task that went otherwise than asked (`err`: its reading, the earlier task's files or its repo wasn't
+ * taken) is taken back by the send itself: setTaskState { to: "cancelled" }, once, as the seat that made it (`orbit cancel` takes a
+ * blocked task alone). Nothing is called after it. `ready`: the answer said so. `flag`: the reading flag, when that is what wasn't
+ * taken; `set`: name `orbit task reading` second when the task isn't known to be cancelled. → `err` with its hint; its exit and code stay.
+ */
+async function takenBack(mc, err, { taskId, ready = false, flag = null, set = false }) {
+  let stands = null; // what is said of a task that isn't known to be cancelled (V1794: never "cancelled" without looking)
+  try {
+    const state = (await mc.call('setTaskState', { taskId, to: 'cancelled' }))?.state;
+    if (typeof state !== 'string') stands = MAY_STAND(taskId, 'setTaskState answered no state');
+    else if (state !== 'cancelled') stands = STILL_STANDS(taskId, `setTaskState answered the state ${JSON.stringify(state)}`);
+  } catch (e) {
+    const refused = e instanceof McError && e.status >= 400 && e.status < 500; // V1813: anything else says nothing of the task
+    stands = (refused ? STILL_STANDS : MAY_STAND)(taskId, e?.message ?? String(e));
+  }
+  if (stands === null) err.hint = `${TAKEN_BACK}${flag && ready ? `. ${TAKEN_BACK_READ}` : ''}`;
+  else err.hint = `${stands}${flag && set ? `. Or set who may read it: orbit task reading ${taskId} ${flag}` : ''}`;
+  return err;
+}
+
 /** --after and --touches for a --repo send (§24.5) → { after?, touches? }. */
-function stacking(args, hasSubject) {
+function stacking(args, noRepo) {
   const out = {};
   for (const flag of ['after', 'touches']) {
     if (args[flag] === undefined) continue;
-    if (hasSubject) throw new OrbitError(`--${flag} is for --repo sends (a subject's tasks never stack and share no folders)`, { exitCode: 2 });
+    if (noRepo) throw new OrbitError(`--${flag} is for --repo sends (a no-repo task never stacks and shares no folders)`, { exitCode: 2 });
     if (args[flag] === true || String(args[flag]).trim() === '') throw new OrbitError(`--${flag} needs a value\nusage: ${USAGE}`, { exitCode: 2 });
   }
   if (args.after !== undefined) out.after = String(args.after).trim();
@@ -322,13 +573,13 @@ async function resume({ args, seat, mc, say }) {
   }
   if (task.state !== 'sending') throw new OrbitError(`task ${taskId} is ${task.state}, not sending; only an interrupted send resumes`, { exitCode: 1 });
   let spec;
-  if (task.kind === 'norepo') spec = { kind: 'norepo', subject: { name: task.subject.name } };
+  if (task.kind === 'norepo') spec = { kind: 'norepo' };
   else {
     const repoPath = resolve(args.repo && args.repo !== true ? String(args.repo) : process.cwd());
     if (!isGitRepo(repoPath)) throw new OrbitError(`${repoPath} is not a git repository; pass --repo <path to project ${task.project.name}>`, { exitCode: 2 });
     const root = repoRoot(repoPath);
     if (layout2) { // §24.3 again, on the line the task was registered with
-      const { mode, refs } = ownRepoRefs({ root, args, say, line: task.project.branch, mode: task.project.mode ?? 'full', resumed: true });
+      const { mode, refs } = ownRepoRefs({ root, args, say, line: task.project.branch, mode: task.project.mode ?? 'full', resumed: taskId });
       spec = { kind: 'ownrepo', project: { name: task.project.name, mode }, repoPath: root, refs };
     } else {
       let mode = task.project.mode ?? 'full';
@@ -346,7 +597,7 @@ async function resume({ args, seat, mc, say }) {
     const bundle = buildBundle(spec, file, say);
     const { upload } = await mc.call('createUpload', { taskId }).catch((e) => { throw gone(e); });
     const { conf } = await uploadAndConfirm({ mc, taskId, upload, file, say }).catch((e) => { throw gone(e); });
-    const result = { orbiterId: task.assignedSeatId, title: task.title, stationId: task.stationId, spaceId: conf.task?.spaceId ?? task.spaceId ?? null, taskId, workBranch: task.workBranch, ...(layout2 && { layout: 2, baseBranch, line: task.project?.line ?? 'main' }), state: conf.task?.state ?? 'ready', resumed: true, bundle: bundleOf(bundle), base: { branch: baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(spec.refs?.fetchWarning && { fetchWarning: spec.refs.fetchWarning }), ...(conf.already && { already: true }), task: conf.task };
+    const result = { orbiterId: task.assignedSeatId, title: task.title, stationId: task.stationId, spaceId: conf.task?.spaceId ?? task.spaceId ?? null, taskId, workBranch: task.workBranch, ...(layout2 && { layout: 2, baseBranch, line: task.project?.line ?? 'main' }), state: conf.task?.state ?? 'ready', resumed: true, bundle: bundleOf(bundle), base: { branch: baseBranch, sha: task.continues ? task.continues.base ?? null : bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(spec.refs?.fetchWarning && { fetchWarning: spec.refs.fetchWarning }), ...(conf.already && { already: true }), ...(task.continues && typeof task.continues === 'object' && { continues: task.continues }), task: conf.task }; // §96.4: base.sha is continues.base
     print(result, args);
     return 0;
   } finally {
@@ -466,6 +717,8 @@ function formationInput(args) {
   for (const flag of ['project', 'subject', 'after', 'touches', 'mode']) {
     if (args[flag] !== undefined) throw usage(`--${flag} isn't for a Formation send: the Formation's map decides the work${flag === 'project' || flag === 'subject' ? ' (--repo names one of its repos)' : ''}`);
   }
+  if (args.continue !== undefined) throw usage('--continue isn\'t for a Formation send: a run starts from its brief (put what it needs there)'); // §96.4: --continue on an Orbiter's send only
+  if (args['no-bring-files'] !== undefined) throw usage('--no-bring-files isn\'t for a Formation send: it goes with --continue, and a run starts from its brief');
   // t-0830: what a Formation send would otherwise ignore is refused, as --touches is
   const ignored = { line: 'a run\'s branch is Mission Control\'s (with --repo, its members work on the repo\'s branch for the run)', 'review-by': 'the Formation\'s gates and its managers decide who approves', 'install-cmd': 'the Formation\'s roles say how its members build and test', 'test-cmd': 'the Formation\'s roles say how its members build and test' };
   for (const [flag, why] of Object.entries(ignored)) if (args[flag] !== undefined) throw usage(`--${flag} isn't for a Formation send: ${why}`);
@@ -478,9 +731,10 @@ function formationInput(args) {
     if (v !== 'here' && v !== 'desk') throw usage('--result is here (this session and the Desk) or desk (the Desk only)');
     resultToGround = v === 'here';
   }
+  const reading = readingOf(args, FORMATION_USAGE); // §93.15: with a Formation too
   const check = Boolean(args.check);
   const title = args.title && args.title !== true ? String(args.title).trim() : '';
-  if (check && !title && args.brief === undefined && args['brief-file'] === undefined) return { name, repo, title: null, brief: null, resultToGround, check }; // --check sends nothing
+  if (check && !title && args.brief === undefined && args['brief-file'] === undefined) return { name, repo, title: null, brief: null, resultToGround, check, reading }; // --check sends nothing
   if (!title) throw usage('missing --title');
   if (cps(title) > RUN_TITLE_MAX) throw new OrbitError(`title is ${cps(title)} characters; the limit is ${RUN_TITLE_MAX}`, { exitCode: 2 });
   let brief;
@@ -489,14 +743,19 @@ function formationInput(args) {
   else brief = title;
   if (!brief.trim()) throw usage('the brief is empty');
   if (cps(brief) > BRIEF_MAX) throw new OrbitError(`brief is ${cps(brief)} characters; the limit is 20,000`, { exitCode: 2 });
-  return { name, repo, title, brief, resultToGround, check };
+  return { name, repo, title, brief, resultToGround, check, reading };
 }
 /** orbit send --formation: whoami's contract, the ready check (§73.5), then createTask { formation } → the run id and "intake". */
-async function sendFormation({ args, space, say }) {
-  const { name, repo, title, brief, resultToGround, check } = formationInput(args);
+async function sendFormation({ args, argv, space, say }) {
+  const { name, repo, title, brief, resultToGround, check, reading } = formationInput(args);
   const seat = await completeSeat(requireSeat());
   const mc = seatClient(seat);
-  const contract = await mc.call('whoami', {}).then((w) => (typeof w?.contract === 'string' ? w.contract : null), () => null);
+  // whoami once: a failed one is "no version" for the ready check, but with one of 93.15's flags it ends the send there, with its
+  // own exit (only a version that was read is too old)
+  let whoErr = null;
+  const contract = await mc.call('whoami', {}).then((w) => (typeof w?.contract === 'string' ? w.contract : null), (e) => { whoErr = e; return null; });
+  if (reading && whoErr) { whoErr.message = `${reading.flag}: Mission Control's version couldn't be read, so nothing was sent (${whoErr.message})`; throw whoErr; }
+  if (reading && !atLeast(contract, S93_MIN_CONTRACT)) throw new OrbitError(S93_WORDS([reading.flag], contract), { code: 'mc_too_old', exitCode: 2 }); // §93.15: before the ready check and the send
   const control = atLeast(contract, CONTROL_MIN_CONTRACT);
   if (resultToGround !== undefined && !control) throw new OrbitError(CONTROL_WORDS.result, { code: 'mc_too_old', exitCode: 2 }); // §73.2: before the send
   const ready = await readyCheck({ seat, contract, control, name, repo, space, resultToGround, say: args.json && !check ? () => {} : say });
@@ -508,13 +767,24 @@ async function sendFormation({ args, space, say }) {
   if (ready.blocks?.length) throw readyRefusal(ready, { name, repo });
   let created;
   try {
-    created = await mc.call('createTask', { formation: { name, ...(repo && { repo }), ...(control && resultToGround !== undefined && { resultToGround }) }, title, brief, ...(space !== undefined && { spaceId: space }) });
-  } catch (e) { throw formationRefusal(e, { name, repo, space }); }
+    created = await createWith(mc, { formation: { name, ...(repo && { repo }), ...(control && resultToGround !== undefined && { resultToGround }) }, title, brief, ...(space !== undefined && { spaceId: space }), ...reading?.part }, { run: true });
+  } catch (e) {
+    if (readersHint(e)) { e.hint = readersHint(e); throw e; } // §93.8
+    throw formationRefusal(e, { name, repo, space });
+  }
   if (!created?.runId) throw new OrbitError('Mission Control answered the Formation send without a run: it speaks a contract below 0.20.0', { code: 'mc_too_old', exitCode: 1, hint: 'Formations come with Mission Control 0.20.0; send to an Orbiter meanwhile (orbit send <orbiterId> …)' });
+  // §93.15 (t-15023): a run's reading not taken; a run isn't taken back (V1774): its sender has Cancel on its page
+  const notTaken = readingNotTaken(created.runId, reading, created);
+  if (notTaken) {
+    notTaken.hint = `cancel the run on its page in the Console first (its sender may). Or set who may read it, once Mission Control has finished updating: orbit task reading ${created.runId} ${readingFlag(reading)}`;
+    throw notTaken;
+  }
   const state = created.state ?? 'intake';
-  if (args.json) { console.log(JSON.stringify({ runId: created.runId, state, formation: name, title, stationId: seat.stationId, spaceId: space ?? null, repo })); return 0; }
+  sayWentAsText(argv, reading, created.runId); // §93.15
+  if (args.json) { console.log(JSON.stringify({ runId: created.runId, state, formation: name, title, stationId: seat.stationId, spaceId: space ?? null, repo, ...readingAnswer(created) })); return 0; }
   say(`run ${created.runId} sent to the Formation "${name}": "${title}" (${state})`);
   if (space !== undefined) say(`station (space): ${space}`);
+  if (wordsLine(created.readableBy)) say(wordsLine(created.readableBy)); // §93.15
   if (repo) say(`repo: ${repo}`);
   say(`runId: ${created.runId}`);
   say(`state: ${state}`);
@@ -529,6 +799,15 @@ export const CONTROL_WORDS = Object.freeze({
 });
 const READY_CHECK_MS = 10_000;
 const STATE_WORDS = { idle: 'idle', on_step: 'on a step', asleep: 'asleep' };
+/** A member's state in words. §97.4 (Uplink 0.23.0, R48 2.12): a member with `overdue` is "gone quiet" in place of idle, and "on a
+ *  step, gone quiet"; asleep stands alone. Pure. */
+export function memberStateWords(m) {
+  const w = wordsOf(STATE_WORDS, m?.state) ?? m?.state;
+  if (!m?.overdue || typeof m.overdue !== 'object') return w;
+  if (m.state === 'idle') return 'gone quiet';
+  if (m.state === 'on_step') return `${w}, gone quiet`;
+  return w;
+}
 const REPO_STATE_WORDS = { attached: 'attached', pending: 'attach pending', missing: 'not attached' };
 const LOWERED_WHAT = { pr: "the run's PR", draft: 'a draft PR', merge: 'the merge at the end', pushMain: 'the push to the default branch' };
 const LOWERED_WHY = { setting: 'its own setting for the repo', access: 'its read access to the repo', uplink: 'its Uplink is below 0.21.15' };
@@ -600,7 +879,7 @@ function prWords(pr) {
 export function readyLines(r, { name, repo } = {}) {
   const lines = [`Ready check: ${r.ok ? 'ready' : 'not ready'}${name ? ` (${name})` : ''}`];
   lines.push('  members:');
-  for (const m of r.members ?? []) lines.push(`    ${m.name ?? m.seatId} · ${m.role || (m.isOrchestrator ? 'Orchestrator' : '?')} · ${wordsOf(STATE_WORDS, m.state) ?? m.state}${m.state === 'asleep' && m.wake === 'auto' ? ' (wakes by itself)' : ''} · ${m.repo === null || m.repo === undefined ? 'Factory' : wordsOf(REPO_STATE_WORDS, m.repo) ?? m.repo}${m.uplinkOk === false ? ` · Uplink ${m.uplink ?? '?'} too old` : ''}`);
+  for (const m of r.members ?? []) lines.push(`    ${m.name ?? m.seatId} · ${m.role || (m.isOrchestrator ? 'Orchestrator' : '?')} · ${memberStateWords(m)}${m.state === 'asleep' && m.wake === 'auto' ? ' (wakes by itself)' : ''} · ${m.repo === null || m.repo === undefined ? 'Factory' : wordsOf(REPO_STATE_WORDS, m.repo) ?? m.repo}${m.uplinkOk === false ? ` · Uplink ${m.uplink ?? '?'} too old` : ''}`);
   const t = r.target ?? {};
   if (t.kind === 'repo') lines.push(`  works in: ${t.repo}, on the run's own branch ${t.branch ?? 'orbit/<runId>-<slug>'}${t.repoOnly ? ' (repo only: nothing of the work goes to the Factory)' : ''}`);
   else if (t.kind === 'pick') lines.push(Array.isArray(t.repos) && t.repos.length ? `  works in: one of ${listWords(t.repos)}: name it with --repo` : "  works in: none of the Formation's repos yet: a manager adds one (its Repos tab)"); // t-2260: MC's pick on a repo error
@@ -649,20 +928,20 @@ function readyRefusal(ready, { name, repo }) {
 }
 
 // ── §60.8: orbit send <orbiter> --to-repo ──
-const TO_REPO_USAGE = 'orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--ring-progress] [--json]';
+const TO_REPO_USAGE = 'orbit send <orbiterId> --to-repo [Owner/name] [--after <taskId> | --line <branch>] [--continue <taskId> [--no-bring-files]] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--secret | --only <handles> | --share <handles>] [--ring-progress] [--json]';
 /** --to-repo's value: true (no name) → null; Owner/name, https://github.com/Owner/name or git@github.com:Owner/name(.git) → "Owner/name". */
 export function toRepoOf(v) {
   if (v === true) return null;
   const raw = String(v).trim();
   // t-1252 (N3): only a bare --to-repo leaves the pick to the Orbiter's setting (V659); an explicit empty value is a mistake
   if (!raw) throw new OrbitError(`--to-repo "${String(v)}" names no repo: give Owner/name, or no value at all to let the Orbiter's setting pick\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
-  if (raw.toLowerCase() === 'factory') throw new OrbitError(`--to-repo names a repo; to send to the Factory leave --to-repo out and send with --subject <name>, or --repo <path> --project <name>\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
+  if (raw.toLowerCase() === 'factory') throw new OrbitError(`--to-repo names a repo; to send to the Factory leave --to-repo out (a no-repo task), or send --repo <path> --project <name>\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
   const url = githubRepoOf(raw);
   if (url) return url;
   if (REPO_RE.test(raw) && !raw.split('/').some((x) => x === '.' || x === '..')) return raw;
   throw new OrbitError(`--to-repo ${raw} isn't a repo: give Owner/name (or https://github.com/Owner/name), or no value to let the Orbiter's setting pick. The Orbiter comes first: orbit send <orbiterId> --to-repo …\nusage: ${TO_REPO_USAGE}`, { code: 'bad_repo', exitCode: 2 });
 }
-/** The usage checks of a --to-repo send, before any call. → { orbiterId, repo, after?, line?, title, brief }. */
+/** The usage checks of a --to-repo send, before any call. → { orbiterId, repo, after?, line?, continues?, bringFiles?, reading, title, brief }. */
 function toRepoInput(args) {
   const usage = (m) => new OrbitError(`${m}\nusage: ${TO_REPO_USAGE}`, { exitCode: 2 });
   for (const flag of ['repo', 'project', 'subject', 'touches', 'mode', 'resume', 'formation', 'install-cmd', 'test-cmd']) {
@@ -670,6 +949,10 @@ function toRepoInput(args) {
   }
   if (args.after !== undefined && args.line !== undefined) throw usage('--after and --line both name where the task starts: give one (--after starts from that task\'s branch)');
   for (const flag of ['after', 'line']) if (args[flag] === true || (args[flag] !== undefined && String(args[flag]).trim() === '')) throw usage(`--${flag} needs a value`);
+  const cont = continueOf(args, TO_REPO_USAGE); // §96.4: its report's folder comes along; the code comes with --after
+  const noBring = noBringOf(args, cont, TO_REPO_USAGE);
+  if (cont !== undefined && args.after !== undefined) throw usage(CONTINUE_AFTER);
+  const reading = readingOf(args, TO_REPO_USAGE); // §93.15
   const repo = toRepoOf(args['to-repo']);
   const orbiterId = args._[0];
   if (!orbiterId) throw usage('missing <orbiterId>');
@@ -682,7 +965,7 @@ function toRepoInput(args) {
   else if (args.brief && args.brief !== true) brief = String(args.brief);
   else brief = title;
   if (brief.length > 20000) throw new OrbitError(`brief is ${brief.length} chars; the limit is 20,000`, { exitCode: 2 });
-  return { orbiterId, repo, ...(args.after !== undefined && { after: String(args.after).trim() }), ...(args.line !== undefined && { line: String(args.line).trim() }), title, brief };
+  return { orbiterId, repo, ...(args.after !== undefined && { after: String(args.after).trim() }), ...(args.line !== undefined && { line: String(args.line).trim() }), ...(cont !== undefined && { continues: cont }), ...(noBring && { bringFiles: false }), reading, title, brief };
 }
 /**
  * §60.8: inside a clone of `repo` (its origin, HTTPS or SSH, without regard to case), refuse when HEAD holds commits no origin/* ref
@@ -700,45 +983,61 @@ export function assertPushedClone(cwd, repo) {
   return root;
 }
 /** createTask { repo }'s refusals in words: the §60 hints, the space's words, the pick's. */
-function toRepoRefusal(e, { orbiterId, space, after, line }) {
+function toRepoRefusal(e, { orbiterId, space, after, line, cont }) {
   if (!(e instanceof McError)) return e;
-  // t-1252 (S3): Mission Control 0.21.6 refuses { kind norepo, repo } as missing_subject before any transport check; both mean "no §60.8"
+  const earlier = continuesRefusal(e, cont); // §96.5, §96.7
+  if (earlier) return earlier;
+  if (readersHint(e)) { e.hint = readersHint(e); return e; } // §93.8
+  // t-1252 (S3): Mission Control 0.21.6 refuses { kind norepo, repo } as missing_subject before any transport check; both mean "no §60.8".
+  // t-14353 (§96.3): from 0.25.0 no send needs a subject, so missing_subject still means only a Mission Control below 0.21.7 (a
+  // --to-repo send never sends one); the Factory send it names meanwhile needs one there, as its hint says
   if (e.status === 400 && (e.code === 'bad_transport' || e.code === 'missing_subject')) return new OrbitError('this station\'s Mission Control takes no --to-repo send: it runs a contract below 0.21.7, where every task goes through the Factory', { code: 'mc_too_old', exitCode: 1, hint: 'send with --subject <name>, or --repo <path> --project <name>, meanwhile' });
   // t-1296 (t-1275 N2): a --line-only send names a line too, so it gets the same hint
-  if (e.code === 'orbiter_too_old' && (after ?? line) !== undefined) e.hint = `${orbiterId} runs an Uplink below 0.21.7, which can't start a repo task from another task's branch or a named line: send without --after or --line, or to another Orbiter`;
+  if (broughtTooOld(e, cont)) e.hint = NO_BRING_HINT(cont); // §101.4: first, since a named line has nothing to do with it
+  else if (e.code === 'orbiter_too_old' && (after ?? line) !== undefined) e.hint = `${orbiterId} runs an Uplink below 0.21.7, which can't start a repo task from another task's branch or a named line: send without --after or --line, or to another Orbiter`;
   else if (e.code === 'orbiter_too_old') e.hint = `${orbiterId} runs an Uplink below the one repo work needs: it updates at its next session start`;
   else if (e.code === 'not_found' && after) e.hint = `--after ${after}: no such task of yours`;
   else {
     const hint = workTargetHint(e.code, e.body, { orbiterId, toRepo: true });
     if (hint) e.hint = hint;
-    else return withSendHints(e, { space, orbiterId });
+    else return withSendHints(e, { space, orbiterId, cont });
   }
   return e;
 }
 /** orbit send <orbiter> --to-repo: createTask { repo } → the task and its target, printed. */
-async function sendToRepo({ args, space, say }) {
+async function sendToRepo({ args, argv, space, say }) {
   const input = toRepoInput(args); // usage checks, then the clone check: both before any call
   assertPushedClone(process.cwd(), input.repo);
   const seat = await completeSeat(requireSeat());
   const mc = seatClient(seat);
-  const progress = await ringProgressPart(mc, args); // §75.6: before the send
+  // §75.6, §93.15, §96.8: the version, read once, before the send
+  const progress = await contractGate(mc, args, [...(input.reading ? [input.reading.flag] : []), ...(input.continues ? ['--continue'] : [])]);
   let created;
   try {
-    created = await mc.call('createTask', {
+    created = await createWith(mc, {
       stationId: seat.stationId, kind: 'norepo', title: input.title, brief: input.brief, assignedSeatId: input.orbiterId,
       repo: input.repo, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }),
+      ...(input.continues !== undefined && { continues: input.continues }), ...(input.bringFiles === false && { bringFiles: false }), ...input.reading?.part,
       ...(space !== undefined && { spaceId: space }), ...progress,
       reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
     });
-  } catch (e) { throw toRepoRefusal(e, { orbiterId: input.orbiterId, space, after: input.after, line: input.line }); }
-  if (!created?.taskId) throw new OrbitError('createTask returned no task', { code: 'bad_answer' });
+  } catch (e) { throw toRepoRefusal(e, { orbiterId: input.orbiterId, space, after: input.after, line: input.line, cont: input.continues }); }
   const target = created.target?.target === 'repo' && typeof created.repo === 'string' ? created.repo : null;
-  if (!target) throw new OrbitError(`Mission Control created ${created.taskId} without saying it goes to a repo: it speaks a contract below 0.21.7`, { code: 'mc_too_old', hint: `cancel ${created.taskId} (orbit cancel ${created.taskId}) and send with --subject or --repo --project meanwhile` });
-  const out = { ...(progress.ringProgress && { ringProgress: true }), taskId: created.taskId, orbiterId: input.orbiterId, title: input.title, stationId: seat.stationId, spaceId: space ?? null, state: created.state ?? 'ready', target: created.target, repo: target, repoBranch: created.repoBranch ?? null, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }), ring: created.ring ?? null };
+  // §93.15 (t-15023): a reading that wasn't taken before --continue's check, and before the repo's when both failed (its words say who may
+  // read it); this task is ready already, so the send takes it back (takenBack)
+  const notTaken = readingNotTaken(created.taskId, input.reading, created);
+  if (notTaken) throw await takenBack(mc, notTaken, { taskId: created.taskId, ready: (created.state ?? 'ready') === 'ready', flag: readingFlag(input.reading), set: true });
+  if (!target) throw await takenBack(mc, new OrbitError(`Mission Control created ${created.taskId} without saying it goes to a repo: it speaks a contract below 0.21.7`, { code: 'mc_too_old' }), { taskId: created.taskId });
+  // §96.8: an older createTask ignores continues: its Orbiter would start without the files
+  if (input.continues !== undefined && !(created.continues && typeof created.continues === 'object')) throw await takenBack(mc, withoutFiles(created.taskId, input.continues), { taskId: created.taskId });
+  const out = { ...(progress.ringProgress && { ringProgress: true }), taskId: created.taskId, orbiterId: input.orbiterId, title: input.title, stationId: seat.stationId, spaceId: space ?? null, state: created.state ?? 'ready', target: created.target, repo: target, repoBranch: created.repoBranch ?? null, ...(input.after !== undefined && { after: input.after }), ...(input.line !== undefined && { line: input.line }), ...readingAnswer(created), ...(created.continues && { base: { sha: created.continues.base ?? null } }), ring: created.ring ?? null };
+  sayWentAsText(argv, input.reading, out.taskId); // §93.15
   if (args.json) { console.log(JSON.stringify(out)); return 0; }
   say(`task ${out.taskId} sent to ${out.orbiterId}: "${out.title}"`);
   if (space !== undefined) say(`station (space): ${space}`);
+  if (wordsLine(out.readableBy)) say(wordsLine(out.readableBy)); // §93.15
   say(`Goes to ${target}${out.repoBranch ? ` (branch ${out.repoBranch})` : ''}`);
+  if (out.continues) say(continuesLine(out.continues)); // §96.4
   if (input.line !== undefined) say(`starts from ${target}'s ${input.line}`);
   if (out.state === 'waiting' && input.after) say(`waiting on ${input.after}; it starts from that task's branch when it delivers`);
   else if (input.after) say(`stacked after ${input.after}: the Orbiter starts from its branch`);
@@ -760,38 +1059,154 @@ export const RING_PROGRESS_WORDS = (contract) => `--ring-progress needs Mission 
 export const RING_PROGRESS_LINE = 'progress: its progress reports ring this session too (at most one every 5 minutes); arm orbit watch, never poll orbit inbox';
 /** createTask's ringProgress part for `args` → {} without the flag, { ringProgress: true } with it; refused below 0.22.1. */
 export async function ringProgressPart(mc, args) {
-  if (args['ring-progress'] !== true) return {};
-  let w;
-  try {
-    w = await mc.call('whoami', {});
-  } catch (e) { // t-4131 (t-4116 NIT-2): an unread version isn't an older one: the failed call's own exit, and nothing sent
-    e.message = `--ring-progress: Mission Control's version couldn't be read, so nothing was sent (${e.message})`;
-    throw e;
+  return contractGate(mc, args, []); // t-4131 (t-4116 NIT-2): an unread version isn't an older one: the failed call's own exit, and nothing sent
+}
+
+/** Every flag that `orbit send` takes on any of its ways, in the help's order; the last two the help doesn't name. */
+export const SEND_FLAGS = Object.freeze(['title', 'brief-file', 'brief', 'subject', 'continue', 'no-bring-files', 'secret', 'only', 'share', 'repo', 'project', 'mode', 'line', 'after', 'touches', 'space', 'install-cmd', 'test-cmd', 'review-by', 'resume', 'to-repo', 'formation', 'result', 'check', 'ring-progress', 'json', 'allow-dirty', 'help']);
+/** How many letters to add, drop or change to turn `a` into `b`. Pure. */
+function lettersApart(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
   }
-  const contract = typeof w?.contract === 'string' ? w.contract : null;
-  if (!atLeast(contract, RING_PROGRESS_MIN_CONTRACT)) throw new OrbitError(RING_PROGRESS_WORDS(contract), { code: 'mc_too_old', exitCode: 2 });
-  return { ringProgress: true };
+  return row[b.length];
+}
+/** The flag that an unknown `key` most likely meant: without regard to capitals, the nearest within two letters, the first in
+ *  SEND_FLAGS of two equally near. → its name, or null. Pure. */
+export function meantFlag(key) {
+  const given = String(key).toLowerCase();
+  let best = null, least = 3;
+  for (const f of SEND_FLAGS) {
+    const d = lettersApart(given, f);
+    if (d < least) { best = f; least = d; }
+  }
+  return best;
+}
+/** The flags of `orbit send` that take no value: args.js reads the word after any other one as its value. */
+const SEND_BOOLEANS = ['json', 'allow-dirty', 'help', 'check', 'ring-progress', 'secret', 'no-bring-files']; // §93.15: --secret takes no value; §96.4: nor --no-bring-files
+/** A word that starts with a dash of any kind (a hyphen, an en or em dash, a minus sign); a lone `-` has its own words (NO_STDIN). */
+const dashed = (w) => /^[\p{Pd}\u2212]/u.test(w) && w !== '-';
+/** V1813: a plain space stands right after its first dash, as in a list ("- one"): as a flag's value it is text, since no flag looks so. */
+const listed = (w) => /^[\p{Pd}\u2212] /u.test(w);
+/** V1813: one of the four flags that say who may read it (any dash, any capitals), right behind a space that isn't the plain one or a
+ *  character that prints nothing: Option and the space bar on a Mac, a paste from a page, a line break. The shell makes one word of it. */
+const GLUED = /(?:[^\S ]|[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800])([\p{Pd}\u2212]+(?:no-secret|secret|only|share))(?![\p{L}\p{N}_-])/iu;
+/** One of the flags that make a reading at the very end of a word, right behind a character that is neither a space nor a dash: two or more
+ *  dashes of any kind, or one en or em dash (a Mac makes one out of --), in any capitals. `[^=]` and the first `.*`: the last one counts. */
+const AT_END = /^.*[^\s\p{Pd}\u2212]((?:[\p{Pd}\u2212]{2,}|[\u2013\u2014])(?:(secret)|(only|share)=([^=\p{Cc}\u2028\u2029]+)))$/isu;
+/**
+ * §93.15 (t-16258): a send that went out with no reading, while a typed word (before `--`) ends in one of its flags: `"the plan"--secret`
+ * is one word for the shell, and ".card--secret" may be meant so: never refused, but said, with the command that does it. One line on
+ * stderr (the first word that fits), after the send; a value that readingOf refuses is text. `id`: the task's or the run's.
+ */
+function sayWentAsText(argv, reading, id) {
+  if (reading) return;
+  const end = argv.indexOf('--');
+  const words = end < 0 ? argv : argv.slice(0, end);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    // §93.15: the value of --brief-file, --repo or --orbiter is no text of the task, after a space or an =: no line for it
+    if (NOT_TEXT.includes(w)) { i++; continue; }
+    if (NOT_TEXT.some((f) => w.startsWith(`${f}=`))) continue;
+    const [, typed, secret, name, value] = AT_END.exec(w) ?? [];
+    if (!typed) continue;
+    let meant;
+    try { meant = readingOf(secret ? { secret: true } : { [name.toLowerCase()]: value }); } catch { continue; }
+    process.stderr.write(`\`${typed}\` went as text: orbit task reading ${id} ${readingFlag(meant)}\n`);
+    return;
+  }
+}
+/** §93.15: the flags whose value is no text of the task (a path, a repo, an Orbiter): sayWentAsText says nothing of it. */
+const NOT_TEXT = Object.freeze(['--brief-file', '--repo', '--orbiter']);
+const NO_STDIN = 'orbit send reads no standard input, so it takes no lone -. Nothing was sent. Give a brief as --brief "…" or --brief-file <path>';
+/** A typed word as a refusal shows it: at most 60 characters, in quotes when it isn't one plain word. */
+const shown = (w) => { const cut = [...w].length > 60 ? `${[...w].slice(0, 60).join('')}…` : w; return /^[^\s\p{Cc}"]+$/u.test(cut) ? cut : JSON.stringify(cut); };
+/**
+ * §93.15 (V1794): the words as typed, before `--`, read as args.js reads them (it drops the dashes and keeps the last of two):
+ * - a flag's separate value that starts with a dash: `--review-by -secret` would take the flag for its value, and the task would go
+ *   open. `--flag=-value` passes, and `listed` (V1813). A known flag after a flag with no value (`--review-by --secret`) is that flag, as
+ *   before. A value that is a lone `-`, after a space or an `=`, is refused (V1813; a loose one in knownInput);
+ * - a word that looks like a flag and has a space in it (`--brief "--fix the footer"`), or a loose one behind an en or em dash;
+ * - --secret, --no-secret, --only or --share twice, or two that don't go together (--no-secret goes with --only or --share);
+ * - one of those four glued to what stands before it (GLUED, V1813), in any word, a flag's value too.
+ */
+function typedInput(argv) {
+  const u = (m) => new OrbitError(m, { exitCode: 2, hint: 'orbit send --help lists its flags' });
+  const noValue = (key, w) => u(`--${key} has no value: ${shown(w)} looks like a flag. Nothing was sent. For a value that starts with a dash write --${key}=…`);
+  const who = [];
+  const end = argv.indexOf('--');
+  for (const w of end < 0 ? argv : argv.slice(0, end)) {
+    const glued = GLUED.exec(w);
+    if (glued) throw u(`${glued[1]} stands right behind a character that isn't a plain space (U+${glued[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}), so it would be sent as text, not read as a flag. Nothing was sent. Put a plain space there; a brief that holds these words goes in with --brief-file`);
+  }
+  for (let i = 0; i < argv.length && argv[i] !== '--'; i++) {
+    const w = argv[i];
+    if (!dashed(w)) continue;
+    if (!w.startsWith('-')) { // args.js reads it as a loose word, and no Orbiter's id starts so
+      const flag = meantFlag(w.replace(/^[\p{Pd}\u2212]+/u, ''));
+      throw u(`orbit send has no flag ${shown(w)}${flag ? `: did you mean --${flag}?` : '.'} Nothing was sent`);
+    }
+    const [name] = w.split('=', 1);
+    if (/\s/.test(name)) throw u(`orbit send has no flag ${shown(w)}. Nothing was sent. For a value that starts with a dash write --<flag>=…`);
+    const key = name === '-h' ? 'help' : name.replace(/^--?/, '');
+    if (['secret', 'no-secret', 'only', 'share'].includes(key)) who.push(`--${key}`);
+    if (!SEND_FLAGS.includes(key) || SEND_BOOLEANS.includes(key)) continue;
+    const joined = w.startsWith('--') && w.includes('=');
+    const next = joined ? w.slice(w.indexOf('=') + 1) : argv[i + 1];
+    if (next === '-') throw u(NO_STDIN);
+    if (joined || next === undefined) continue;
+    if (listed(next)) i += 1; // its value, as args.js takes it: not looked at as a flag
+    else if (dashed(next) && (!next.startsWith('--') || next === '--' || /\s/.test(next.split('=', 1)[0]))) throw noValue(key, next);
+  }
+  const two = who.find((f, i) => who.indexOf(f) !== i);
+  if (two) throw u(`say once who may read it: ${two} is given twice. Nothing was sent`);
+  const against = who.filter((f) => f !== '--no-secret' || who.includes('--secret'));
+  if (against.length > 1) throw u(`say once who may read it: ${listWords(against)} don't go together. Nothing was sent`);
+}
+/** §93.15 (V1767): a flag `orbit send` doesn't know, or a second loose word, is exit 2 before any other check and any call, on every
+ *  way and with --resume: passed over, the task would go open, or without a person it names. V1794: typedInput's too; V1813: a loose `-`. */
+function knownInput(args, argv) {
+  typedInput(argv);
+  const unknown = Object.keys(args).find((k) => k !== '_' && !SEND_FLAGS.includes(k));
+  if (unknown !== undefined) {
+    const flag = meantFlag(unknown);
+    throw new OrbitError(`orbit send has no flag --${unknown}${flag ? `: did you mean --${flag}?` : '.'} Nothing was sent`, { exitCode: 2, hint: 'orbit send --help lists its flags' });
+  }
+  if (args._.includes('-')) throw new OrbitError(NO_STDIN, { exitCode: 2, hint: 'orbit send --help lists its flags' }); // V1813
+  if (args._.length > 1) throw new OrbitError(`orbit send takes one loose word, the Orbiter's id, and got ${listWords(args._.map((w) => JSON.stringify(w)))}. A list of handles has no space in it: --only ann,bob`, { exitCode: 2 });
 }
 
 /** §91.3 (R39, Uplink 0.22.4, t-10413): only a person's device sends a task. */
 export const SEND_NOT_GROUND = "only a person's device sends a task: this seat is an Orbiter";
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'allow-dirty', 'help', 'check', 'ring-progress'], aliases: { h: 'help' } });
+  const args = parseArgs(argv, { booleans: SEND_BOOLEANS, aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
   // §91.3: a seat that isn't a ground seat (an Orbiter enrolled with a token, M5) is told so before any other check, call, clone
   // check or bundle: a new send, --to-repo, --formation and --resume alike. A file with no `kind` is a ground seat (isGroundSeat);
-  // a device with no seat file (or one that can't be read) is answered as before, its usage errors included.
+  // a device with no seat file (or one that can't be read) is answered as before, its usage errors included. Only a plain object can be
+  // an Orbiter's seat: a file that holds `"x"`, `1`, `true` or `[]` is answered as before too (NIT-1 of 0.22.4's review, t-14353).
   let local = null;
   try { local = readSeat(); } catch { local = null; }
-  if (local && !isGroundSeat(local)) throw new OrbitError(SEND_NOT_GROUND, { code: 'not_ground_seat', exitCode: 1 });
+  const plain = local !== null && typeof local === 'object' && !Array.isArray(local);
+  if (plain && !isGroundSeat(local)) throw new OrbitError(SEND_NOT_GROUND, { code: 'not_ground_seat', exitCode: 1 });
+  knownInput(args, argv); // §93.15 (V1767, V1794): before every other check, for every way and --resume
   const say = (m) => { if (!args.json) console.log(m); };
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });
   if (args.space !== undefined && args.resume) throw new OrbitError('--space is for a new send: a resumed task keeps the station it was sent to', { exitCode: 2 });
   const space = args.space !== undefined ? String(args.space).trim() : undefined;
   if (args['ring-progress'] === true && (args.formation !== undefined || args.resume !== undefined)) throw new OrbitError(`--ring-progress is for a new send to an Orbiter: ${args.formation !== undefined ? 'a Formation run\'s gates and questions come to your inbox, and its result rings this session when it lands here' : 'a resumed task keeps what it was sent with'}\nusage: ${USAGE}`, { exitCode: 2 }); // §75.6
-  if (args['to-repo'] !== undefined) return sendToRepo({ args, space, say }); // §60.8: its usage and clone checks come before any call
-  if (args.formation !== undefined) return sendFormation({ args, space, say }); // §56.9: its usage checks come before the seat's first call
+  if (args.resume !== undefined) { // §93.15, §96.4: a resumed task keeps who may read it and what it goes on from
+    // V1813 (t-15706): all four, in any form: `--secret=true` is a text and `--no-secret` a false, and neither may be dropped without a word
+    const flag = args.secret !== undefined ? (args.secret === false ? 'no-secret' : 'secret') : ['only', 'share', 'continue', 'no-bring-files'].find((f) => args[f] !== undefined);
+    if (flag) throw new OrbitError(`--${flag} is for a new send: a resumed task keeps what it was sent with${['continue', 'no-bring-files'].includes(flag) ? '' : ', and who may read it'}\nusage: ${USAGE}`, { exitCode: 2 });
+    if (args._.length) throw new OrbitError(`--resume takes the task's id and no loose word (got ${JSON.stringify(args._[0])}): a resumed task goes on as it was sent. Nothing was sent\nusage: ${USAGE}`, { exitCode: 2 });
+  }
+  if (args['to-repo'] !== undefined) return sendToRepo({ args, argv, space, say }); // §60.8: its usage and clone checks come before any call
+  if (args.formation !== undefined) return sendFormation({ args, argv, space, say }); // §56.9: its usage checks come before the seat's first call
   if (args.result !== undefined || args.check) throw new OrbitError(`--${args.check ? 'check' : 'result'} goes with --formation: it is about a Formation run\nusage: ${FORMATION_USAGE}`, { exitCode: 2 }); // §73.2, §73.5
   const seat = await completeSeat(requireSeat()); // a seat enrolled while whoami was down has no station yet
   const mc = seatClient(seat);
@@ -807,23 +1222,36 @@ export async function run(argv) {
   else if (args.brief && args.brief !== true) brief = String(args.brief);
   else brief = title;
   if (brief.length > 20000) throw new OrbitError(`brief is ${brief.length} chars; the limit is 20,000`, { exitCode: 2 });
-  const hasSubject = args.subject && args.subject !== true;
-  const hasRepo = args.repo && args.repo !== true;
-  if (hasSubject === hasRepo) throw new OrbitError(`say one of --subject <name> or --repo <path> --project <name>\nusage: ${USAGE}`, { exitCode: 2 });
-  if (hasSubject && args.line !== undefined) throw new OrbitError('--line is for --repo sends (a subject\'s line is always main)', { exitCode: 2 });
+  // §96.3 (t-14353): with no --repo it is a no-repo send, --subject or not (a label only); either with no value is still exit 2
+  for (const flag of ['subject', 'repo']) {
+    if (args[flag] !== undefined && (args[flag] === true || String(args[flag]).trim() === '')) throw new OrbitError(`--${flag} needs a value${flag === 'subject' ? ' (or leave it out: a no-repo task needs none)' : ': the path of the repo to send'}\nusage: ${USAGE}`, { exitCode: 2 });
+  }
+  const hasSubject = args.subject !== undefined;
+  const hasRepo = args.repo !== undefined;
+  if (hasSubject && hasRepo) throw new OrbitError(`say one of --subject <label> (a no-repo task) or --repo <path> --project <name>, not both\nusage: ${USAGE}`, { exitCode: 2 });
+  const cont = continueOf(args); // §96.4
+  const noBring = noBringOf(args, cont);
+  if (cont !== undefined && hasRepo) throw new OrbitError(`--continue goes on from an earlier task's files, on a no-repo send (or --to-repo): not with --repo. To start from another task's code, stack on it with --after <taskId>\nusage: ${USAGE}`, { exitCode: 2 });
+  if (cont !== undefined && args.after !== undefined) throw new OrbitError(`${CONTINUE_AFTER}\nusage: ${USAGE}`, { exitCode: 2 });
+  if (!hasRepo) { // §96.3: these stay usage errors without a repo
+    for (const flag of ['project', 'line', 'mode']) if (args[flag] !== undefined) throw new OrbitError(`--${flag} is for --repo sends (a no-repo task has no repo${flag === 'line' ? ': its line is always main' : ''})\nusage: ${USAGE}`, { exitCode: 2 });
+  }
   // §41 G8: the --mode and --line values are usage checks, so they come before the Orbiter check (ownRepoRefs tests them again)
   if (hasRepo && args.mode && args.mode !== true && !['full', 'snapshot'].includes(String(args.mode))) throw new OrbitError('--mode must be full or snapshot', { exitCode: 2 });
   if (hasRepo && args.line && args.line !== true) lineFor(String(args.line)); // an empty --line is the default line, as ownRepoRefs reads it
-  const stack = stacking(args, hasSubject);
-  const progress = await ringProgressPart(mc, args); // §75.6: after the usage checks, before the pick and the bundle
+  const stack = stacking(args, !hasRepo);
+  const reading = readingOf(args); // §93.15
+  const subjectName = hasSubject ? checkName(String(args.subject).trim(), 'subject') : null;
+  // §75.6, §93.15, §96.8: after the usage checks, before the pick and the bundle; whoami once, and only for a flag that needs it
+  const progress = await contractGate(mc, args, [...(reading ? [reading.flag] : []), ...(cont !== undefined ? ['--continue'] : [])]);
+  if (hasSubject && cont === undefined) say(SUBJECT_LABEL_LINE); // §96.3
 
   const stationId = seat.stationId;
   let spec, body, root = null, refs = null;
-  if (hasSubject) {
-    const name = checkName(String(args.subject), 'subject');
+  if (!hasRepo) {
     await checkPick({ seat, orbiterId, space, say }); // §41 G8: after every usage check, before anything is built
-    spec = { kind: 'norepo', subject: { name } };
-    body = { kind: 'norepo', subject: { name } };
+    spec = { kind: 'norepo' };
+    body = { kind: 'norepo', ...(subjectName && { subject: { name: subjectName } }), ...(cont !== undefined && { continues: cont }), ...(noBring && { bringFiles: false }) }; // §96.3: no subject when none was given
   } else {
     const name = checkName(String(args.project), 'project');
     const repoPath = resolve(String(args.repo));
@@ -846,7 +1274,7 @@ export async function run(argv) {
     const bundle = buildBundle(spec, file, say);
     let created;
     try {
-      created = await mc.call('createTask', {
+      created = await createWith(mc, {
         transport: 'bundle',
         stationId,
         title,
@@ -855,14 +1283,19 @@ export async function run(argv) {
         ...stack,
         ...(space !== undefined && { spaceId: space }), // §32.1 line 9: createTask takes it (§25.3)
         ...progress, // §75.6
+        ...reading?.part, // §93.15
         assignedSeatId: orbiterId,
         reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
       });
-    } catch (e) { throw withSendHints(e, { ...stack, space, orbiterId }); }
-    if (!created?.taskId) throw new OrbitError('createTask returned no task', { code: 'bad_answer' });
+    } catch (e) { throw withSendHints(e, { ...stack, space, orbiterId, cont, noSubject: !hasRepo && !hasSubject }); }
     const taskId = created.taskId;
-    if (!created.upload?.url) throw new OrbitError(`Mission Control created ${taskId} but minted no upload: it speaks a contract below 0.2`, { code: 'mc_too_old', hint: 'Mission Control must run contract 0.2.0 for the bundle transport (§14)' });
-    if (!created.baseBranch) throw new OrbitError(`Mission Control created ${taskId} without naming its base: it speaks a contract below 0.10.0`, { code: 'mc_too_old', hint: 'cancel it (it is "sending"), and update Mission Control to contract 0.10.0 (§24) before this Uplink sends' });
+    // §93.15 (t-15023, V1794): the reading first, before the upload and before --continue's check: other people may read the task meanwhile
+    const notTaken = readingNotTaken(taskId, reading, created);
+    if (notTaken) throw await takenBack(mc, notTaken, { taskId, ready: created.state === 'ready', flag: readingFlag(reading) });
+    const unfit = !created.upload?.url ? 'but minted no upload: it speaks a contract below 0.2' : !created.baseBranch ? 'without naming its base: it speaks a contract below 0.10.0' : null; // §14, §24
+    if (unfit) throw await takenBack(mc, new OrbitError(`Mission Control created ${taskId} ${unfit}`, { code: 'mc_too_old' }), { taskId });
+    // §96.8: an older createTask ignores continues: the task would start empty, so nothing is uploaded
+    if (cont !== undefined && !(created.continues && typeof created.continues === 'object')) throw await takenBack(mc, withoutFiles(taskId, cont), { taskId });
     say(`task ${taskId} created (sending); uploading in.bundle…`);
     let conf;
     try {
@@ -871,8 +1304,9 @@ export async function run(argv) {
       e.hint = `${e.hint ? `${e.hint}. ` : ''}Task ${taskId} is still "sending": run orbit send --resume ${taskId}${root ? ` --repo ${root}` : ''} to upload again`;
       throw e;
     }
-    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), ...(progress.ringProgress && { ringProgress: true }), task: conf.task };
+    const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: created.continues ? created.continues.base ?? null : bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), ...(progress.ringProgress && { ringProgress: true }), ...readingAnswer(created), task: conf.task }; // §96.4: base.sha is continues.base
     print(result, args);
+    sayWentAsText(argv, reading, taskId); // §93.15
     return 0;
   } finally {
     rmSync(dir, { recursive: true, force: true });

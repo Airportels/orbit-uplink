@@ -68,15 +68,18 @@ function alternatesRepo(repoPath) {
   return dir;
 }
 
-/** M1: the subject base as `in.bundle`: one orphan root commit holding README.md ("subject: <name>") under refs/heads/base. */
-export function makeSubjectBundle({ name, out }) {
+/** §96.2, §96.3 (Uplink 0.23.0, t-14353; R42 2.3): the words of a no-repo task's root commit, its README.md and its message. They name
+ *  nothing: no subject, no title (a subject is a label only, and a base is the task's own). */
+export const TASK_BASE_WORDS = "An Orbit task's base.";
+/** M1: a no-repo task's base as `in.bundle`: one orphan root commit holding README.md (TASK_BASE_WORDS) under refs/heads/base. */
+export function makeSubjectBundle({ out }) {
   const dir = tmpDir('subject');
   try {
     git(dir, ['init', '-q']);
-    const blob = git(dir, ['hash-object', '-w', '--stdin'], { input: `subject: ${name}\n` });
+    const blob = git(dir, ['hash-object', '-w', '--stdin'], { input: `${TASK_BASE_WORDS}\n` });
     git(dir, ['update-index', '--add', '--cacheinfo', `100644,${blob},README.md`]);
     const tree = git(dir, ['write-tree']);
-    const sha = git(dir, ['commit-tree', tree, '-m', `subject: ${name}`], { env: ORBIT_GIT_IDENTITY });
+    const sha = git(dir, ['commit-tree', tree, '-m', TASK_BASE_WORDS], { env: ORBIT_GIT_IDENTITY });
     git(dir, ['update-ref', BASE_REF, sha]);
     git(dir, ['bundle', 'create', '--quiet', out, BASE_REF]);
     const v = verifyBundle(out, BASE_REF, { repo: dir });

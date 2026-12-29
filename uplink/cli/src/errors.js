@@ -49,7 +49,7 @@ export const reposOfDetails = (body) => {
 };
 /**
  * §60.3, §60.8 (Mission Control and Uplink 0.21.7): the hint for a send's refusal by where the Orbiter's work goes, for an Orbiter
- * send to the Factory (--subject, --repo with --project) and for `--to-repo` alike. → a hint, or undefined for another code.
+ * send to the Factory (a no-repo send, --repo with --project) and for `--to-repo` alike. → a hint, or undefined for another code.
  */
 export function workTargetHint(code, body, { orbiterId = 'the Orbiter', toRepo = false } = {}) {
   const repos = reposOfDetails(body);
@@ -62,7 +62,7 @@ export function workTargetHint(code, body, { orbiterId = 'the Orbiter', toRepo =
     case 'repo_only_no_repo':
       return `${orbiterId} takes repo work only and has no repo attached: ask for one on its Repos tab in the Console, or ask its holder to change Where work goes`;
     case 'factory_only':
-      return toRepo ? `${orbiterId} sends all its work to the Factory (Where work goes: Factory only): send with --subject <name>, or --repo <path> --project <name>, instead of --to-repo` : undefined;
+      return toRepo ? `${orbiterId} sends all its work to the Factory (Where work goes: Factory only): send without --to-repo (a no-repo task), or with --repo <path> --project <name>, instead` : undefined;
     case 'repo_not_yours':
       return `only ${orbiterId}'s holder, the person who asked for that repo, or the owner may send work into it`;
     case 'repo_not_attached':

@@ -3,15 +3,21 @@
 // §41 G7 (0.13.5): the Orbiters the signed-in person holds, on one line after the Pending line (`orbiters` in --json), when
 // person.json's handle is the seat's and the seat has its station. One deadline covers the token refresh and listMyOrbiters; it
 // runs beside the seat calls, and is never an error (no line, nothing in errors[]). Names are JSON-quoted (R31); no task title.
-// Each state is the one people read (§41 G6, M38.13: orbiters.js liveState), not the seat's: on a claimed or working task, working.
+// Each state is the one people read (§41 G6, M38.13: orbiters.js liveState), not the seat's: on a claimed or working task, working;
+// `quiet` in place of idle or working while the row carries `overdue` (§97.4, Uplink 0.23.0).
 // §42 U7 (0.13.6): --hook only reports. It never updates (`--no-update` is still accepted and changes nothing); the Update line
 // names `orbit update` with the 10-minute timeout Claude Code needs for it (U25).
 // §57.4 (v0.19.0): a ground seat's heartbeat carries this computer's name as `machine` (heartbeatBody); none when it has none.
+// §93.13, §93.15 (Uplink 0.23.0, t-14353): Mission Control 0.25.0 stops each listTasks query at the newest 2,000 when its states are
+// open ones only, as all of status' are: a list with exactly that many rows is named, "tasks assigned to me: only the newest 2,000
+// are listed", under the Pending line (`cut` in --json, only when there is one). Status reads no version (the hook has 1.5 s): below
+// 0.25.0 no list is cut, and one of exactly 2,000 would be named all the same.
 import { writeSync } from 'node:fs';
 import { parseArgs } from '../args.js';
 import { readSeat, readConfig, readPerson, orbitHome, isGroundSeat } from '../store.js';
 import { completeSeat } from './seat.js';
 import { liveState } from './orbiters.js';
+import { cutsOf, cutLine } from './inbox.js';
 import { seatClient, personClient, mcBaseUrl } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { UPLINK_VERSION, CONTRACT_VERSION, compareVersions } from '../version.js';
@@ -173,6 +179,16 @@ export async function collectStatus({ timeoutMs = 1500, hook = false, session, c
   const waitingList = waiting.status === 'fulfilled' ? (Array.isArray(waiting.value) ? waiting.value : waiting.value?.tasks ?? []) : [];
   out.waiting = waitingList.map((t) => ({ id: t.id, after: t.after?.taskId ?? null, title: t.title }));
   for (const r of [mine, reports]) if (r.status === 'rejected' && !out.errors.includes(r.reason.message)) out.errors.push(r.reason.message);
+  // §93.13: a list with exactly its cap of rows was cut (the start hook's `created` is every open state, read whole for the reports)
+  const rowsOf = (r) => (r.status === 'fulfilled' ? (Array.isArray(r.value) ? r.value.length : Array.isArray(r.value?.tasks) ? r.value.tasks.length : 0) : 0);
+  const createdRows = created ? await Promise.resolve(created).then((v) => (Array.isArray(v) ? v.length : Array.isArray(v?.tasks) ? v.tasks.length : 0), () => 0) : null;
+  const cut = cutsOf([
+    { list: 'tasks assigned to me', states: PENDING_MINE, rows: rowsOf(mine) },
+    { list: 'reports waiting on me', states: PENDING_REPORTS, rows: createdRows ?? rowsOf(reports) },
+    { list: 'interrupted sends', states: SENDING, rows: rowsOf(sending) },
+    { list: 'tasks waiting', states: WAITING, rows: rowsOf(waiting) },
+  ]);
+  if (cut.length) out.cut = cut;
   return out;
 }
 
@@ -199,6 +215,7 @@ export function formatBlock(s, { hook = false, sessionLines = [] } = {}) {
     const t = s.pending?.tasks ?? '?';
     const r = s.pending?.reports ?? '?';
     lines.push(`Pending: ${t} task${t === 1 ? '' : 's'} assigned to me · ${r} report${r === 1 ? '' : 's'} waiting on me (delivered/blocked) · see /orbit-inbox`);
+    for (const c of Array.isArray(s.cut) ? s.cut : []) lines.push(`${cutLine(c)} (Mission Control lists no more in one call)`); // §93.13
     if (s.stuck?.tasks) lines.push(`Stuck: ${s.stuck.tasks} blocked task${s.stuck.tasks === 1 ? '' : 's'} wait${s.stuck.tasks === 1 ? 's' : ''} on you${s.stuck.relayed ? ` (${s.stuck.relayed} relayed from the Console)` : ''} · orbit inbox, then orbit steer <taskId> "…" or orbit cancel <taskId>`); // §53.4
     if (Array.isArray(s.orbiters)) lines.push(orbitersLine(s.orbiters)); // §41 G7
     if (s.waiting?.length) lines.push(`Waiting: ${s.waiting.map((x) => `${x.id} on ${x.after ?? '?'}`).join(' · ')} (each starts when the task it waits on delivers)`);

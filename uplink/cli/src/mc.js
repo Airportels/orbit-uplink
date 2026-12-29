@@ -12,6 +12,11 @@ import { McError, OrbitError } from './errors.js';
 import { readConfig, readSeat, isGroundSeat } from './store.js';
 import { SESSION_CALLS, PERSON_SESSION_CALLS, sessionIn, applySessionOut, dropBinding, writeBinding, OTHER_SEAT_LINE } from './session.js';
 
+/** The Console's address (Firebase Hosting), as orbitctl's consoleOrigin: ORBIT_CONSOLE_URL names another (a test, a staging station). */
+export const consoleOrigin = () => String(process.env.ORBIT_CONSOLE_URL || 'https://airportels-orbit.web.app').replace(/\/+$/, '');
+/** A task's page in the Console (t-15469). */
+export const consoleTaskUrl = (taskId) => `${consoleOrigin()}/tasks/${taskId}`;
+
 export function mcBaseUrl(config = readConfig()) {
   const u = process.env.ORBIT_MC_URL || config.mcUrl;
   if (!u) {
@@ -151,6 +156,8 @@ export async function mcCall(fn, body, opts = {}) {
   }
 }
 
+/** The codes of a call that found nobody to talk to: Mission Control never saw it. A connection that broke isn't one of them. */
+const NEVER_LEFT = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'];
 async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
   const base = baseUrl ?? mcBaseUrl();
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
@@ -169,6 +176,8 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
       const why = e.name === 'TimeoutError' ? `no answer within ${timeoutMs} ms` : e.cause?.code ?? e.message;
       const err = new McError(0, 'unreachable', `Mission Control unreachable at ${base} (${why})`);
       if (e.name === 'TimeoutError') err.timedOut = true; // §74.4.2: the call passed the client's limit (timeoutMs)
+      err.why = why;
+      if (NEVER_LEFT.includes(e.cause?.code)) err.neverLeft = true; // V1794: no connection was made, so nothing was asked
       throw err;
     }
     try {
@@ -177,6 +186,7 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
       const why = e.name === 'TimeoutError' ? `no answer within ${timeoutMs} ms` : e.cause?.code ?? e.message;
       const err = new McError(0, 'unreachable', `Mission Control unreachable at ${base} (${why})`);
       if (e.name === 'TimeoutError') err.timedOut = true;
+      err.why = why;
       throw err;
     }
     if (!(misrouteRetry() && res.status === 200 && text === MISROUTED) || i >= MISROUTE_RETRIES) break;

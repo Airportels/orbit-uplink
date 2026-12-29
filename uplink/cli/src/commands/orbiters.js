@@ -12,6 +12,8 @@
 // Mission Control's answer as it came.
 // §82.7 (Uplink 0.21.22): a paused row's state (table and --json) is `paused`, or `pausing` while it still finishes its task, from
 // OrbiterRow.pause (82.6; pause.js pauseState); any other row's is liveState's.
+// §97.4 (Uplink 0.23.0, R48 2.12): a row with `overdue` (Mission Control 0.24.12) reads `quiet` in place of `idle` or `working`, in
+// the table, its --json and `orbit status`; a paused row stays paused, and `never` and `offline` stay.
 import { parseArgs } from '../args.js';
 import { requirePerson, readSeat } from '../store.js';
 import { getIdToken } from '../auth.js';
@@ -77,14 +79,17 @@ export const noneHeld = (stationId) => `no Orbiters held in station ${stationId}
  * §41 G6 (M38.13): an Orbiter's state as people read it, in the Console's orbiterState order. Mission Control's OrbiterRow.state is
  * the seat's last heartbeat, and a cloud Orbiter heartbeats at a session's start and after a task, nearly always idle (claimTask never
  * changes it). So: `never` as Mission Control says, else `working` on a claimed or working task (an offline seat included), else
- * `offline` as Mission Control says, else `idle`. A row with no state keeps null (the line prints `unknown`, the table `-`). Pure.
+ * `offline` as Mission Control says, else `idle`. A row with no state keeps null (the line prints `unknown`, the table `-`).
+ * §97.4 (R48 2.12): `quiet` in place of `idle` or `working` while the row carries `overdue` ({ kind, since }). Pure.
  */
 export function liveState(row) {
   const s = row?.state;
   if (s === undefined || s === null) return null;
   if (s === 'never') return 'never';
-  if (row?.current?.state === 'claimed' || row?.current?.state === 'working') return 'working';
-  return s === 'offline' ? 'offline' : 'idle';
+  const quiet = !!row?.overdue && typeof row.overdue === 'object';
+  if (row?.current?.state === 'claimed' || row?.current?.state === 'working') return quiet ? 'quiet' : 'working';
+  if (s === 'offline') return 'offline';
+  return quiet ? 'quiet' : 'idle';
 }
 
 /** An OrbiterRow as `--json` prints it: the state people read (`paused` or `pausing` for a paused row, §82.7; else liveState), pool

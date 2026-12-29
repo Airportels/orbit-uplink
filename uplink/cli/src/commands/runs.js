@@ -17,6 +17,10 @@
 // words through one function, checkWords (`max_deploys ≥ 2`, `channel is "canary"`); a Boolean's as before.
 // §90.6 (Uplink 0.22.4, t-10255): orbit run prints an ended run's `orbit pull` line only to its sender (run.senderHandle is the signed-in
 // person's handle); to anyone else "Its sender has the result. orbit pull t-N works only if you may read the whole station." (pullLine).
+// §93.11, §93.15 (Uplink 0.23.0, Mission Control 0.25.0, t-14353): a run a manager may not read comes as getRun's hidden detail (run.hidden
+// set): orbit run prints its id, Formation, state and sender, then "You can't read this run." (hiddenRunLines), never the empty steps
+// nor "result: none". Its 404 from 0.25.0 (whoami's contract; none read counts as 0.25.0) says "it isn't there, or its sender hasn't
+// opened it to you"; below, as before. pullLine to anyone else is "Its sender has the result.": orbit pull brings home the sender's own.
 import { parseArgs } from '../args.js';
 import { readPerson, readSeat } from '../store.js';
 import { seatClient, personClient } from '../mc.js';
@@ -209,7 +213,22 @@ export function settingsWords(sv) {
  * is told `orbit pull`; anyone else that the sender has it, since from Mission Control 0.24.9 only its sender, or a person who may
  * read the whole station, opens the result task.
  */
-export const pullLine = (taskId, mine) => (mine ? `bring it home: orbit pull ${taskId}` : `Its sender has the result. orbit pull ${taskId} works only if you may read the whole station.`);
+export const pullLine = (taskId, mine) => (mine ? `bring it home: orbit pull ${taskId}` : 'Its sender has the result.'); // §93.15: pull brings home the sender's own only
+export const S93_RUNS_CONTRACT = '0.25.0';
+/** 93.15: the words of a run's 404 from Mission Control 0.25.0 (93.11: the one 404 for anyone who may not read it), and before. */
+export const RUN_404_WORDS = (runId, stationId, contract) => `there is no run ${runId} you can open in ${stationId}: it isn't there, or ${contract && !atLeast(contract, S93_RUNS_CONTRACT) ? "it is a Formation's you aren't in and didn't send to" : "its sender hasn't opened it to you"} [not_found]`;
+export const HIDDEN_RUN_LINE = "You can't read this run.";
+/** 93.11, 93.15: getRun's hidden detail (a manager who may not read the run): its id, Formation, state and sender, then that they can't read it. Pure. */
+export function hiddenRunLines(d) {
+  const run = d?.run ?? {};
+  return [
+    `${run.id} · ${shown(d?.formation?.name ?? run.formationName ?? run.formationId ?? '?')} · ${stateWords(run)}`,
+    `sent by @${run.senderHandle ?? '?'} · ${whenWords(run.startedAt)}${run.endedAt ? ` · ended ${whenWords(run.endedAt)}` : ''}`,
+    HIDDEN_RUN_LINE,
+  ];
+}
+/** 93.4: a HiddenRun carries `hidden` ("secret", "private" or "old"). */
+export const isHiddenRun = (d) => typeof d?.run?.hidden === 'string' && d.run.hidden !== '';
 /**
  * RunDetail (getRun) as §73.6's sample; `sent` is the MyRunRow of a run this person sent, when listMyRuns found it; `mine` whether the
  * signed-in person sent it (§90.6: by run.senderHandle, not by whether listMyRuns found it).
@@ -242,7 +261,7 @@ export function runDetailLines(d, { sent = null, seat = null, mine = false } = {
     const time = s.to ? `${hhmm(s.from)}–${hhmm(s.to)}` : `since ${hhmm(s.from)}`;
     const commit = (s.links ?? []).find((l) => l.label === 'commit' && typeof l.url === 'string');
     const sha = commit ? commit.url.split('/').pop().slice(0, 12) : null;
-    lines.push(`  ${i + 1} ${s.stepTitle ?? s.stepId}  ${s.roleName || '?'}  ${s.seatName ?? s.seatId}  ${s.outcome}  ${time}${s.summary ? `  ${s.summary}` : ''}${sha ? `  commit ${sha}` : ''}${!sha && s.branch ? `  branch ${s.branch}` : ''}`);
+    lines.push(`  ${i + 1} ${s.stepTitle ?? s.stepId}  ${s.roleName || '?'}  ${s.seatName ?? s.seatId}  ${s.outcome}  ${time}${s.summary ? `  ${s.summary.replace(/\s*\n\s*/g, ' · ')}` : ''}${sha ? `  commit ${sha}` : ''}${!sha && s.branch ? `  branch ${s.branch}` : ''}`);
   });
   const ended = ['done', 'failed', 'cancelled'].includes(run.state);
   const rt = d.resultTask;
@@ -265,9 +284,17 @@ export async function runRun(argv) {
   try {
     d = await mc.call('getRun', { stationId, runId });
   } catch (e) {
-    if (e instanceof McError && e.code === 'not_found') throw new OrbitError(`there is no run ${runId} you can open in ${stationId}: it isn't there, or it is a Formation's you aren't in and didn't send to [not_found]`, { code: 'not_found', exitCode: 1, hint: 'orbit runs lists the runs you sent; --station <s> for another station' });
+    if (e instanceof McError && e.code === 'not_found') {
+      const { contract } = await seatAndContract(); // §93.15: the words by version
+      throw new OrbitError(RUN_404_WORDS(runId, stationId, contract), { code: 'not_found', exitCode: 1, hint: 'orbit runs lists the runs you sent; --station <s> for another station' });
+    }
     if (e instanceof McError && e.code === 'http_404') throw new OrbitError(RUNS_WORDS.noFormations, { code: 'mc_too_old', exitCode: 1 });
     throw e;
+  }
+  if (isHiddenRun(d)) { // §93.11, §93.15: a manager who may not read it
+    if (args.json) console.log(JSON.stringify(d));
+    else for (const l of hiddenRunLines(d)) console.log(l);
+    return 0;
   }
   const { seat, contract } = await seatAndContract();
   const mine = typeof d?.run?.senderHandle === 'string' && d.run.senderHandle !== '' && d.run.senderHandle === person.handle; // §90.6

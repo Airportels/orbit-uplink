@@ -255,6 +255,7 @@ export function spendCollect({ home, sessionId, transcript, sinceMs = null, nowM
     const pend = had0 && typeof had0 === 'object' && had0.days ? had0 : { from: null, to: null, days: {} };
     const added = { calls: 0, total: 0 };
     let bad = 0;
+    const named = new Set(Object.values(mark.files).filter((v) => typeof v === 'string')); // every call a mark of this session names
     for (const file of spendFiles(transcript)) {
       let text = main;
       if (file !== transcript) { try { text = fs.readFileSync(file, 'utf8'); } catch { continue; } }
@@ -262,6 +263,11 @@ export function spendCollect({ home, sessionId, transcript, sinceMs = null, nowM
       bad += read.bad;
       const after = spendOwn(mark.files, file);
       let start = 0;
+      if (typeof after !== 'string' && had) {
+        // 69.2 (R56, Uplink 0.23.0): a file with no mark of its own, in a session that has one (its file copied to another folder),
+        // starts after the last call that any mark names; with none of them in it (a new subagent's, a copy that ends before), at its start
+        for (let i = read.calls.length - 1; i >= 0; i--) if (named.has(read.calls[i].id)) { start = i + 1; break; }
+      }
       if (typeof after === 'string') {
         const at = read.calls.findIndex((c) => c.id === after);
         if (at < 0) { // a mark not found (the file rewritten): nothing counted here, the mark moves to its last settled call

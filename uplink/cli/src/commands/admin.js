@@ -40,14 +40,21 @@ function withMemberHint(e) {
   return e;
 }
 
-/** A yes/no question on the controlling terminal; exit 2 without one (pass --yes to skip the question), and always on win32 (W26). */
+/** `admin retire`'s words when there is no terminal to ask on. */
+export const NO_TERMINAL = 'no terminal to confirm on; pass --yes to retire without a question';
+
+/**
+ * A yes/no question on the controlling terminal; exit 2 `no_terminal` without one, and always on win32 (W26). The words of that
+ * refusal are the caller's (`o.noTerminal`, `o.windows`): they say what to pass instead (admin retire: --yes, its default; slot
+ * recycle --force: --warned with the ids it printed, Uplink 0.23.0, §93.15). `o` also takes platform.js's overrides.
+ */
 export function confirmOnTerminal(question, o = {}) {
-  if (isWindows(o)) throw new OrbitError(WIN_NO_TERMINAL, { exitCode: 2, code: 'no_terminal' });
+  if (isWindows(o)) throw new OrbitError(o.windows ?? WIN_NO_TERMINAL, { exitCode: 2, code: 'no_terminal' });
   let fd;
   try {
     fd = openSync('/dev/tty', 'r+');
   } catch (e) {
-    throw new OrbitError(`no terminal to confirm on; pass --yes to retire without a question (/dev/tty: ${e.code ?? e.message})`, { exitCode: 2, code: 'no_terminal' });
+    throw new OrbitError(`${o.noTerminal ?? NO_TERMINAL} (/dev/tty: ${e.code ?? e.message})`, { exitCode: 2, code: 'no_terminal' });
   }
   try {
     writeSync(fd, `${question} [y/N] `);

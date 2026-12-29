@@ -88,14 +88,23 @@ orbit slot add --account <label> [--station s] [--key-to-stdout]   admins: mint 
 orbit slot rotate <seatId> [--key-to-stdout]          admins: a fresh key for a slot (the old key dies at once); seat id and doorbell kept
 orbit slot list [--station s] [--live]                admins: the station's slots: seat id, name, account, state, doorbell, lastSeenAt,
                                                       slot state, epoch, recycledAt, bound person; --live leaves out retired slots
-orbit slot recycle <seatId> [--force] [--epoch <n>]   admins: a fresh session for a slot: epoch + 1, the old session stopped; --force
-                                                      releases its claimed or working tasks to ready
-orbit slot prompt <seatId>                            admins: the paste instructions and the first prompt again (never the key)
+orbit slot recycle <seatId> [--force [--warned t-1,t-2]] [--epoch <n>]
+                                                      admins: a fresh session for a slot: epoch + 1, the old session stopped; work in
+                                                      its hands refuses it; --force shows those tasks and asks first; --warned names them
+orbit slot prompt <seatId> [--for-wake]               admins: the paste instructions and the first prompt again (never the key), with
+                                                      a new start code when the slot needs one; --for-wake: a saved wake's, no code
 orbit admin seats [--all] [--station s]               admins: every seat of the station; --all includes retired seats
 orbit admin cancel <taskId> --reason "…"              admins: cancel any task but a closed or cancelled one
 orbit admin retire <seatId> [--force] [--yes]         admins: retire a seat for good (its key dies at once); asks on a terminal unless --yes
-orbit send <orbiterId> --title "…" [--brief-file f] (--subject <name> | --repo <path> --project <name> [--mode full|snapshot]
-           [--line <branch>] [--after <taskId>] [--touches a/,b/]) [--space <id>] [--ring-progress]   send a task; `orbit send --help` lists every flag
+orbit send <orbiterId> --title "…" [--brief-file f] [--continue <taskId> | --repo <path> --project <name> [--mode full|snapshot]
+           [--line <branch>] [--after <taskId>] [--touches a/,b/]] [--space <id>] [--secret | --only <handles> | --share <handles>]
+           [--ring-progress]                          send a task; `orbit send --help` lists every flag
+                                                      without --repo it is a no-repo task, which starts empty (--subject is a label
+                                                      only); --continue <taskId> goes on from that finished task's files (Mission
+                                                      Control 0.25.0), and the files sent with it come along too;
+                                                      --no-bring-files beside it leaves those behind
+                                                      --secret, --only <handles>, --share <handles> (Mission Control 0.25.0): who can
+                                                      read it; the send prints who can. A handle in --review-by lets nobody read it
                                                       --ring-progress (Mission Control 0.22.1): the Orbiter's progress reports ring this session
                                                       too, at most one every 5 minutes; follow progress with orbit watch, never by polling
 orbit send --resume <taskId> [--repo <path>]          finish an interrupted send
@@ -113,7 +122,7 @@ orbit inbox [--json] [--all] [--fyi] [--no-runs]      your open items first (mos
                                                       your tasks); read it once per ring, never on a timer
 orbit answer <itemId> [<optionId | "text">]           answer one of your items; a note on its task, and the seat is rung
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
-orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home
+orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home (your own tasks: another person's is read with orbit task show)
 orbit close <taskId> [--pr <n>] [--force]             close a task you created
 orbit steer <taskId> "<words>" | --body-file <f>      a blocked task of yours: tell its Orbiter how to get past the block
 orbit cancel <taskId>                                 a blocked task of yours: abort it (Mission Control 0.16.0)
@@ -131,13 +140,21 @@ orbit task start --title "…" [--space <id>] [--json]   a ground task for this 
 orbit task report --did "…" [--did "…"] [--state s] [--need s] [--next s]   a progress report on it (Did / State / Need / Next)
 orbit task done --did "…" [--state s]                 its final report: the task is done
 orbit task current [--json]                           this session's open ground task, if any
+orbit task list (--space <id> | --shared) [--states a,b] [--limit n] [--cursor c] [--json]
+                                                      a space's tasks, or the tasks shared with you (Mission Control 0.25.0); one you
+                                                      can't read shows as "Secret task" or "Private task"
+orbit task show <taskId> [--json]                     one task as this device reads it: its brief, newest report and notes
+orbit task reading <taskId | runId> (--default | --share <handles> | --only <handles> | --secret) [--json]
+                                                      who may read a task or run you sent (Mission Control 0.25.0)
 orbit update                                          update the plugin and reinstall this CLI (as a copy)
 orbit heartbeat [--state s] [--doorbell <pr>]         one heartbeat (orbiters register their doorbell with it)
 orbit --version [--check-deps]                        the version; --check-deps exits 1 when the CLI can't load its dependencies
 ```
 
-An example: `orbit send alice-orbiter-1 --subject plan --title "Draft the plan" --brief-file brief.md` sends a no-repo task to
-alice's Orbiter.
+An example: `orbit send alice-orbiter-1 --title "Draft the plan" --brief-file brief.md` sends a no-repo task to alice's Orbiter,
+and `orbit send alice-orbiter-1 --title "Revise the plan" --brief-file brief.md --continue t-12` sends one that goes on from t-12's
+files. What was sent with t-12 comes along too; `--no-bring-files` leaves it behind. Add `--secret`, or
+`--only kai,mo`, when only you, or you and those people, may read it.
 
 ## Files and environment
 
@@ -197,11 +214,17 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
   the new value, then start a fresh session.
 - `orbit slot list`: a table without hashes or keys, with each slot's display name (`-` while it has none) beside its id. `--live`
   (0.21.12) asks Mission Control (0.21.8 and later) for live slots only: retired slots are left out.
-- `orbit slot recycle <seatId> [--force] [--epoch <n>]`: a fresh session for the slot. The old session is stopped on its next call to
-  Mission Control; key and doorbell are kept. Claimed or working tasks refuse it unless `--force`, which releases them to `ready`. It
-  prints the new epoch, the released tasks and the three steps (archive the old session, start a new one in the environment, paste
-  the first prompt: `orbit slot prompt`). It sends the epoch you saw (`--epoch`, else the one `orbit slot list` shows just before):
-  when someone recycled the slot meanwhile, nothing is done, it says so and exits 1.
+- `orbit slot recycle <seatId> [--force [--warned t-1,t-2]] [--epoch <n>]`: a fresh session for the slot. The old session is stopped
+  on its next call to Mission Control; key and doorbell are kept. Work in the Orbiter's hands refuses it (`slot_busy`): hold it
+  instead, so it finishes and takes nothing new. Only when it is stuck, `--force` (0.23.0) asks for a plain recycle first, which an
+  idle slot takes as it is; on `slot_busy` it prints on stderr each task in its hands, when Orbit last heard from it and that work
+  not pushed is lost, then asks for a yes on the terminal. A yes forces it, naming the tasks it printed: claimed and working tasks
+  go back to `ready` for the next session, a blocked one stays blocked. Anything else sends nothing (exit 1). With no terminal it
+  stops (exit 2, `no_terminal`) and names the ids to pass: `--warned t-1,t-2` forces it with those ids and doesn't ask. A task that
+  isn't named stops it again (`slot_busy`). It prints the new epoch, the released tasks and the three steps (archive the old session
+  at once, start a new one in the environment, paste the first prompt: `orbit slot prompt`). It sends the epoch you saw (`--epoch`,
+  else the one `orbit slot list` shows at the start), in every call: when someone recycled the slot meanwhile, nothing is done, it
+  says so and exits 1.
 - `orbit admin seats`, `orbit admin cancel <taskId> --reason "…"` and `orbit admin retire <seatId>`: every seat; cancelling any task
   but a closed or cancelled one (the reason is required); retiring a seat for good (its key dies at once, its id is never reused;
   claimed or working tasks refuse it unless `--force`). Retiring can't be undone, so the command asks on a terminal unless `--yes`.
@@ -210,8 +233,11 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
 ## Bundles: this Mac never touches the factory
 
 - `orbit send` builds a git bundle of your work in a throw-away repo under `$ORBIT_HOME/tmp` (nothing lands in your repo), creates
-  the task, uploads the bundle to the signed URL Mission Control gives, and confirms it (the Orbiter is rung). `--subject <name>`
-  is no-repo work; `--repo <path> --project <name>` sends your repo: the line's tip on its remote as the shared base, plus your
+  the task, uploads the bundle to the signed URL Mission Control gives, and confirms it (the Orbiter is rung). Without `--repo` it
+  is no-repo work: no code goes along, and from Mission Control 0.25.0 the task starts from a base of its own, empty unless
+  `--continue <taskId>` brings an earlier task's folder, and the files sent with it unless `--no-bring-files` is there
+  (`--subject` is a label only, and its root commit names nothing);
+  `--repo <path> --project <name>` sends your repo: the line's tip on its remote as the shared base, plus your
   `HEAD` when it differs (your unpushed commits ride on the task, never on the shared base). A file over 95 MB in history, Git LFS,
   a pack over 500 MB or a shallow clone switch it to snapshot mode (one commit of the current tree), and it says so.
 - Stacking your own tasks: `--after <taskId>` waits on one of your own tasks and starts from its work; `--touches a/,b/` names the
@@ -220,7 +246,10 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
   `orbit inbox` list such tasks with that command.
 - `orbit pull <taskId>`: own-repo work arrives as a local branch `orbit/<taskId>` (snapshot work as patches on it); no-repo work as
   files under `--out`; a no-repo delivery with no files prints "nothing to bring home" and exits 0. Uplink never pushes to your
-  origin.
+  origin. It brings home your own tasks only: a crewmate's run result or repo task is "another person's task" (exit 2); read it with
+  `orbit task show <taskId>`.
+- `orbit inbox` and `orbit status` say when Mission Control cut a list: from 0.25.0 each list holds at most the newest 500 tasks, or
+  2,000 when it asks for open states only ("only the newest 500 are listed").
 - `orbit close <taskId>`: Mission Control merges a no-repo task's result and closes the task; it refuses before `orbit pull` unless
   `--force`.
 

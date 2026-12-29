@@ -30,6 +30,12 @@
 // http_404, nor the session resolver's) is "There's no task t-N you can open: it isn't there, or it isn't yours. If it's a Formation
 // run's result, open the run in the Console.": a crewmate's task and a run's result read alike to a seat that may not open them. A
 // 403 keeps its hint.
+// §93.15 (Uplink 0.23.0, t-14353): `orbit pull` brings home the sender's own results only, as the rule was. From Mission Control 0.25.0
+// a crewmate's device can read the task. So for every kind of task (t-15469), before its transport and its bundle are looked at, its
+// createdBy.personUid is compared with whoami's seat.personUid: another person's task is "t-12 is another person's task: only its
+// sender brings its work home. Read it: orbit task show t-12", exit 2, at every version. A task with no createdBy.personUid (an old
+// one) is pulled as today, with no whoami. A whoami that fails ends the pull with its own exit. The bundle path keeps
+// getResultDownload's own check too (and conflict 2, §52.5).
 import { rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
@@ -46,6 +52,20 @@ export const FACTORY_REPO = 'Airportels/orbit-factory';
 export const factoryUrl = (env = process.env) => env.ORBIT_FACTORY_URL || `https://github.com/${FACTORY_REPO}.git`;
 /** The Formation parts whose final is the run's result (56.4): the wrap-up, and a changes round's new wrap-up. */
 export const RESULT_PARTS = Object.freeze(['wrapup', 'changes']);
+/** 93.15: pull's words for another person's task. */
+export const NOT_SENDER_WORDS = (taskId) => `${taskId} is another person's task: only its sender brings its work home. Read it: orbit task show ${taskId}`;
+/**
+ * 93.15: a task's work is brought home by its sender only: createdBy.personUid against whoami's seat.personUid. A task
+ * with none (an old one) passes, as today; anyone else's is exit 2, not_the_sender.
+ */
+export async function senderCheck(mc, task, taskId = task?.id) {
+  const sender = task?.createdBy?.personUid;
+  if (typeof sender !== 'string' || sender === '') return;
+  const w = await mc.call('whoami', {});
+  const me = w?.seat?.personUid;
+  if (typeof me === 'string' && me !== '' && me === sender) return;
+  throw new OrbitError(NOT_SENDER_WORDS(taskId), { code: 'not_the_sender', exitCode: 2 });
+}
 const runPage = (task) => `the run's page in the Console (Formations, then run ${task.formation?.runId ?? '?'})`;
 
 /**
@@ -276,6 +296,7 @@ export async function run(argv) {
   }
   const { task, reports } = got;
   if (!task) throw new OrbitError(`no task ${taskId}`);
+  await senderCheck(mc, task, taskId); // §93.15: the sender's own, for every kind of task, before the transport and the bundle
   // §56.9 R19, t-1837 (SHOULD-1): a run's task first, a repo run's too, so its step task is refused before the repo path
   if (task.kind === 'formation' || (task.formation && typeof task.formation === 'object')) return pullRunResult({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } });
   if (typeof task.repo === 'string' && task.repo) return pullRepoTask({ task, reports, args, say: (m) => { if (!args.json) console.log(m); } }); // §60.8: before any bundle check

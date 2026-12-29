@@ -24,6 +24,10 @@
 // §90.6 (Uplink 0.22.4, t-10255): a task whose digest carries an `error` (from Mission Control 0.24.9, a task the seat may not read), or
 // whose getTask fallback failed, prints "(can't be read)" in place of "(no report yet)"; `--json` gives that task `unread: true`, and
 // nothing else in it changes.
+// §93.13, §93.15 (Uplink 0.23.0, Mission Control 0.25.0, t-14353): each listTasks query stops at the newest 500, or 2,000 when `states`
+// names open states only (neither closed nor cancelled), and the bare array can't say it was cut. From 0.25.0 (whoami's contract) a
+// query that answers exactly that many rows is named: "tasks assigned to me: only the newest 500 are listed" (cutLines), above the
+// tasks; --json adds `cut: [{ list, cap }]` when there is one. `orbit status` says the same of its lists (its lists name open states).
 import { parseArgs } from '../args.js';
 import { readBinding, claudeSessionId } from '../session.js';
 import { requireSeat, readPerson, isGroundSeat } from '../store.js';
@@ -66,6 +70,21 @@ export const atLeast = (v, min) => {
   return true;
 };
 
+export const CUT_MIN_CONTRACT = '0.25.0';
+/** 93.13: a listTasks query's cap: 2,000 when `states` names open states only, else 500. Pure. */
+export const capOf = (states) => (Array.isArray(states) && states.length > 0 && states.every((x) => !['closed', 'cancelled'].includes(x)) ? 2000 : 500);
+/** 93.15's words for one list that has exactly its cap of rows. Pure. */
+export const cutLine = ({ list, cap }) => `${list}: only the newest ${cap.toLocaleString('en-US')} are listed`;
+/** The cut lists of `answers` (each { list, states, rows }): those with exactly their cap of rows, each list once. Pure. */
+export function cutsOf(answers) {
+  const out = [];
+  for (const a of answers) {
+    const cap = capOf(a.states);
+    if (a.rows === cap && !out.some((c) => c.list === a.list)) out.push({ list: a.list, cap });
+  }
+  return out;
+}
+const rowsIn = (x) => (Array.isArray(x) ? x.length : Array.isArray(x?.tasks) ? x.tasks.length : 0);
 const tasksOf = (x) => (Array.isArray(x) ? x : x?.tasks ?? []);
 const latest = (reports) => [...(reports ?? [])].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
 const when = (iso) => (iso ? iso.replace('T', ' ').slice(0, 16) + 'Z' : '');
@@ -86,6 +105,9 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
     ...(since ? [mc.call('listTasks', { assignedTo: 'me', ...since }), mc.call('listTasks', { createdBy: 'me', ...since })] : []),
     ...(reported ? [mc.call('listTasks', { reportedTo: 'me', ...states }).catch(() => [])] : []), // never fails the inbox
   ]);
+  // §93.13: which query was cut (exactly its cap of rows), from 0.25.0
+  const asked = [['tasks assigned to me', states.states], ['tasks I sent', states.states], ...(since ? [['cancelled tasks assigned to me', since.states], ['cancelled tasks I sent', since.states]] : []), ...(reported ? [['run results reported to me', states.states]] : [])];
+  const cut = atLeast(contract, CUT_MIN_CONTRACT) ? cutsOf(asked.map(([list, st], i) => ({ list, states: st, rows: rowsIn(lists[i]) }))) : [];
   const byId = new Map();
   for (const t of lists.flatMap(tasksOf)) byId.set(t.id, t);
   let tasks = [...byId.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id < b.id ? 1 : -1));
@@ -93,11 +115,13 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
   if (!all) tasks = tasks.filter((t) => t.state !== 'closed' && (t.state !== 'cancelled' || recentCancel(t)));
   tasks = tasks.slice(0, limit);
   const details = atLeast(contract, DIGESTS_MIN_CONTRACT) ? await digestsOf(mc, tasks) : await viaGetTask(mc, tasks);
-  return tasks.map((t, i) => {
+  const rows = tasks.map((t, i) => {
     const d = details[i];
     const side = t.createdBy?.seatId === seat.seatId ? 'created' : t.assignedSeatId !== seat.seatId && t.alsoReportTo?.seatId === seat.seatId ? 'reported' : 'assigned'; // §73.2: a run's result
     return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side, ...(d === UNREAD && { unread: true }) }; // §90.6
   });
+  Object.defineProperty(rows, 'cut', { value: cut, enumerable: false }); // §93.13: the lists that were cut (not a row)
+  return rows;
 }
 
 /** A getTask answer as a digest (§68.5's shape): its newest report, how many notes, its newest `steer: ` note. */
@@ -211,7 +235,7 @@ export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {})
   const lines = [];
   for (const { task: t, latestReport: r, notes, side, steer, unread } of items) {
     const who = side === 'created' ? `→ ${t.assignedSeatId}` : side === 'reported' ? '← the run' : `← ${t.createdBy?.seatId ?? '?'}`;
-    const what = side === 'reported' || t.kind === 'formation' ? `result of run ${t.formation?.runId ?? '?'}${t.repo ? ` (${t.repo})` : ''}` : t.kind === 'norepo' ? `subject ${t.subject?.name}` : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
+    const what = side === 'reported' || t.kind === 'formation' ? `result of run ${t.formation?.runId ?? '?'}${t.repo ? ` (${t.repo})` : ''}` : t.kind === 'norepo' ? 'no repo' : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
     lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
     if (side === 'reported') lines.push(t.state === 'delivered' ? `        the run's result: orbit pull ${t.id} brings the work home; orbit close ${t.id} accepts it (or the Desk)${fyiOf?.(t.id) ? `; its FYI: orbit clear ${fyiOf(t.id)}` : ''}` : `        the run's result (${t.state})${t.state === 'closed' ? ': accepted' : ': a changes round is on it'}`); // §73.2
     if (isRelayed(t)) lines.push(`        relayed from the Console ${when(t.relay.at)}${t.relay.seen ? ' (picked up)' : ''}: orbit steer ${t.id} "…" or orbit cancel ${t.id}`); // §53.4
@@ -257,6 +281,7 @@ export async function run(argv) {
       results: items.results ?? null, // §56.9 R19
       ...(runs ? items.landings?.length && { landings: items.landings } : { landings: null, runs: 'skipped' }), // §73.7: only when there is one; §74.4.1
       ...(items.runsError && { runsError: items.runsError }), // §74.4.2
+      ...(fetched.cut?.length && { cut: fetched.cut }), // §93.13
       tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }), ...(i.unread && { unread: true }) })), // §90.6
     }, null, 2));
     await seenAfter(tasks, order, seat);
@@ -273,7 +298,7 @@ export async function run(argv) {
   out.push(...(items.items
     ? formatItems(items.items.filter((it) => !((isRunResult(it) || isLanding(it)) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`]));
-  out.push('', 'tasks:', formatInbox(tasks, seat, { mark: (t) => order.taskMark(t), fyiOf: (id) => resultFyi.get(id) ?? null }));
+  out.push('', 'tasks:', ...(fetched.cut ?? []).map(cutLine), formatInbox(tasks, seat, { mark: (t) => order.taskMark(t), fyiOf: (id) => resultFyi.get(id) ?? null }));
   console.log(out.join('\n'));
   await seenAfter(tasks, order, seat); // §53.3: after the output, so it never holds it
   return 0;
