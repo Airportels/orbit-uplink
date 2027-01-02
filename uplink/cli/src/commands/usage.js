@@ -22,7 +22,7 @@ import { usageFrom } from './heartbeat.js';
 import { saveFigures, readSaved, readMark, updateMark, writeJsonAtomic, usagePaths, mcTooOld, pct, MC_OLD_MS } from '../usage.js';
 import { spendRunsOn } from '../spend.js';
 import { contractOf, contractAtLeast } from '../ground-task.js';
-import { transcriptOf, prepareSpend, spendDone, blockSummary } from '../ground-spend.js';
+import { transcriptOf, prepareSpend, postWithSpend } from '../ground-spend.js';
 
 const USAGE = 'orbit usage [--usage <0..1>] [--five-hour <0..1>] [--weekly-resets <iso>] [--five-hour-resets <iso>] [--model <id>] [--effort <word>] [--json]';
 const FLAGS = ['usage', 'five-hour', 'weekly-resets', 'five-hour-resets', 'model', 'effort', 'json'];
@@ -72,22 +72,20 @@ export async function run(argv) {
   if (sid) body.claudeSessionId = sid;
   const client = seatClient(seat);
   let prep = null;
-  if (contractAtLeast(await contractOf(client))) { // §69.4: from Mission Control 0.21.13
-    prep = prepareSpend({ sid, transcript: transcriptOf(sid), waitMs: 10_000 });
+  const contract = await contractOf(client);
+  if (contractAtLeast(contract)) { // §69.4: from Mission Control 0.21.13
+    prep = prepareSpend({ sid, transcript: transcriptOf(sid), contract, waitMs: 10_000 });
     if (prep.unread && sid) process.stderr.write(`spend: not read (${prep.unread})\n`);
     Object.assign(body, prep.fields);
     if (runsOn) body.runsOn = runsOn;
   }
   try {
-    const r = await client.call('postGroundUsage', body);
-    spendDone(prep, true);
+    const { res: r, sent } = await postWithSpend(prep, body, () => client.call('postGroundUsage', body), { say: (line) => process.stderr.write(`${line}\n`) });
     writeJsonAtomic(usagePaths.mark(), { at, usage, source: 'session', result: 'sent', finishedAt: new Date().toISOString() });
-    const sent = prep?.block ? blockSummary(prep.block) : null;
     if (args.json) console.log(JSON.stringify({ sent: { ...body, ...(body.account && { account: { email: '(sent)' } }) }, received: r, ...(sent && { spendSent: sent }) })); // 70.3: the email is never printed
     else console.log(`usage sent: 5h ${pct(usage.fiveHourUtilization)} · week ${pct(usage.weeklyUtilization)} (source session${sid ? ', this Claude session' : ''})${sent ? `; spend: ${sent.calls} call(s), ${sent.total} tokens` : ''}`);
     return 0;
   } catch (e) {
-    spendDone(prep, false);
     if (e instanceof McError && e.status === 404) {
       updateMark({ mcOldUntil: new Date(Date.now() + MC_OLD_MS).toISOString() });
       throw new OrbitError('saved here; not sent: this station\'s Mission Control is older than 0.19.0 and doesn\'t take a device\'s usage yet');

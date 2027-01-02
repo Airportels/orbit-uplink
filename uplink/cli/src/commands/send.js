@@ -100,23 +100,25 @@
 //   task went open); and with --resume any of the four in any form (`--secret=true` was dropped without a word) and any loose word.
 // - Every way's createTask gets 60 s, the function's own limit, and when its own answer never came (a timeout, a cut connection, an
 //   answer that can't be read, a 5xx) the send says that the task, or the run, may be there and where to look, and with a reading flag to
-//   look who may read it (104.7, V1794, t-15579; createWith). It never sends again by itself. A refusal keeps its words.
+//   look who may read it (104.7, V1794, t-15579; createWith). Before it says so it asks with the send's `press` alone, and sends
+//   once more only where nothing was made (104.11, R66-U2B). A refusal keeps its words.
 // - Every send prints `readableBy.words` when the answer has it, and --json carries `readableBy` (and `continues`, with base.sha
 //   its base). A createTask 404 that names `details.taskId` is that task's, never the station's (spaceRefusal).
 import { readFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, readPerson, readSeat, isGroundSeat } from '../store.js';
-import { seatClient, personClient, noTaskError, consoleTaskUrl } from '../mc.js';
+import { seatClient, personClient, noTaskError, isTaskNotFound, isOverUse, consoleTaskUrl } from '../mc.js';
 import { getIdToken } from '../auth.js';
 import { OrbitError, McError, workTargetHint, wordsOf } from '../errors.js';
-import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, tmpDir } from '../factory.js';
+import { makeSubjectBundle, makeRepoBundle, prePushCheck, checkName, sendDir } from '../factory.js';
 import { resolveSendRefs, lineFor } from '../repo.js';
 import { putBundle } from '../bundle.js';
 import { isGitRepo, repoRoot, isClean, originRepo, sameRepo, unpushedOnHead, githubRepoOf } from '../git.js';
 import { completeSeat } from './seat.js';
 import { atLeast } from './inbox.js';
 import { ownName } from '../session.js';
+import { pressOf } from '../send-press.js'; // §104.11 (R66-U2B)
 
 const USAGE = 'orbit send <orbiterId> --title "…" [--brief-file f | --brief "…"] [--subject <label>] [--continue <taskId> [--no-bring-files] | --repo <path> --project <name> [--mode full|snapshot] [--line <branch>] [--after <taskId>] [--touches a/,b/]] [--space <id>] [--secret | --only <handles> | --share <handles>] [--ring-progress] | orbit send --resume <taskId> [--repo <path>] | orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f] [--space <id>]';
 const FORMATION_USAGE = 'orbit send --formation <name> [--repo owner/name] --title "…" [--brief-file f | --brief "…"] [--space <id>] [--result here|desk] [--secret | --only <handles> | --share <handles>] [--check] [--json]';
@@ -151,6 +153,8 @@ export const SEND_HELP = `usage: orbit send <orbiterId> --title "…" [--continu
   --install-cmd <c>, --test-cmd <c>
   --review-by <x>       who reviews it. A handle there doesn't let them read the task: --share or --only does
   --resume <taskId>     finish an interrupted send
+                        No answer to a send? Run the same command again within a day: it asks for that send first, and sends
+                        only where nothing was made (Mission Control 0.30.0). Once answered, the same command is a new send
   --to-repo [Owner/name] send the work to the Orbiter's attached repo instead of the Factory (Mission Control 0.21.7):
                         no Owner/name lets the Orbiter's setting pick. Nothing is built or uploaded: the Orbiter starts from
                         the repo on GitHub, so push your work first. With --after <taskId> (your repo task on the same repo)
@@ -214,15 +218,44 @@ function ownRepoRefs({ root, args, say, line = null, mode: given = null, resumed
   return { mode, refs };
 }
 
+/** R66-U2D: a call of a task that is made already. Told to wait (§75.5), it throws the line, so that what goes on with the task is named beside it. */
+const ofMade = (mc, fn, taskId, more = {}) => mc.call(fn, { taskId }, { ...more, overUse: 'throw' });
+/** The task itself, when a refusal has to be told from a send that went through; null when it can't be read, and a wait is said. */
+const readOf = (mc, taskId) => ofMade(mc, 'getTask', taskId).then((x) => x?.task, (e) => { if (isOverUse(e)) process.stderr.write(`orbit: ${e.message}\n`); return null; });
+
+/** confirmUpload, asked once more when its answer never came (it answers `already` for a task it has made ready); `unconfirmed` on the error when the second try can't tell either. */
+async function confirmed(mc, taskId, say) {
+  try {
+    const conf = await ofMade(mc, 'confirmUpload', taskId);
+    if (conf && typeof conf === 'object') return conf; // a 200 with a page is no answer
+  } catch (e) {
+    if (!isLost(e)) throw e;
+  }
+  say('no answer to the confirm; asking once more');
+  try {
+    const conf = await ofMade(mc, 'confirmUpload', taskId, { timeoutMs: SEND_MS });
+    if (!conf || typeof conf !== 'object') throw new OrbitError("confirmUpload: Mission Control's answer can't be read", { code: 'bad_answer', exitCode: 1 });
+    return conf;
+  } catch (e) {
+    e.unconfirmed = true;
+    if (e.code !== 'invalid_state') throw e;
+    const task = await readOf(mc, taskId);
+    if (!task?.bundles?.in || task.state === 'cancelled') throw e;
+    return { task, already: true }; // its Orbiter has claimed it already: the first one went through
+  }
+}
+
+/** What goes on with a task whose upload or confirm failed. */
+const goOn = (taskId, resumeWith, e) => (e.unconfirmed ? `Task ${taskId} may be sent: ${resumeWith} says so, or uploads again` : `Task ${taskId} is still "sending": run ${resumeWith} to upload again`);
+
 async function uploadAndConfirm({ mc, taskId, upload, file, say }) {
   const remint = async () => {
     say('the upload URL was refused or the network failed once; minting a fresh one');
-    return (await mc.call('createUpload', { taskId })).upload;
+    return (await ofMade(mc, 'createUpload', taskId)).upload;
   };
   const put = await putBundle(upload, file, { remint });
   say(`in.bundle uploaded (${put.bytes} bytes); confirming…`);
-  const conf = await mc.call('confirmUpload', { taskId });
-  return { put, conf };
+  return { put, conf: await confirmed(mc, taskId, say) };
 }
 
 function print(result, args) {
@@ -458,24 +491,54 @@ function readersHint(e) {
 }
 /** The answer's fields of 93.5 and 96.4, as a send keeps them for --json. */
 const readingAnswer = (created) => ({ ...(created?.readableBy && typeof created.readableBy === 'object' && { readableBy: created.readableBy }), ...(created?.continues && typeof created.continues === 'object' && { continues: created.continues }) });
+/** No answer of its own came back: a timeout, a cut connection, a 5xx. A refusal (4xx) and a call that never left this device are none. */
+const isLost = (e) => e instanceof McError && !e.neverLeft && !(e.status > 0 && e.status < 500);
+const isMade = (x, run) => Boolean(x && typeof x === 'object' && (x.taskId || (run && x.runId)));
+/** 104.11: after this, the same command typed again is safe: this Mission Control knows a press. */
+export const AGAIN_WORDS = 'Or run the same command again: it asks for this very send first, so it makes no second one';
+const ENDED = ['cancelled', 'closed', 'done', 'failed']; // a send that somebody has dealt with since: the command typed again is a new one
 /**
- * createTask of every way of a send: SEND_MS, once (it never sends again by itself), and 104.7's words when its own answer never came: a
- * timeout, a cut connection, an answer that can't be read (no JSON, or none of the id that it must hold) or a 5xx. A refusal (4xx) is
- * thrown as it came, and so is a call that never left this device (mc.js's neverLeft).
+ * createTask of every way of a send (104.11, R66-U2B): one press, one task. The id is made and kept before the request (send-press.js). When
+ * the send's own answer never comes, or can't be read, it asks with the press alone: that makes nothing at any Mission Control. What the
+ * press made is the answer (`already`); "nothing" (404) sends once more, the same press; any other answer, as an older Mission Control's
+ * 400, says nothing, and the send ends in 104.7's words, as before. `tip`: the bundle's, so that other commits are another send.
  */
-async function createWith(mc, body, { run = false } = {}) {
-  const lost = (how, code) => new OrbitError(NO_ANSWER_WORDS(how, { run, reading: body.reading !== undefined }), { code, exitCode: 1 });
-  let created;
-  try {
-    created = await mc.call('createTask', body, { timeoutMs: SEND_MS });
-  } catch (e) {
-    if (!(e instanceof McError) || e.neverLeft || (e.status > 0 && e.status < 500)) throw e;
-    if (e.timedOut) throw lost(`Mission Control didn't answer the send within ${Math.round(SEND_MS / 1000)} s`, e.code);
-    if (e.status > 0) throw lost(`Mission Control can't say whether the send went through (${e.message})`, e.code);
-    throw lost(`Mission Control's answer to the send was lost on the way (${e.why})`, e.code);
+async function createWith(mc, body, { run = false, tip = null } = {}) {
+  const say = (line) => process.stderr.write(`${line}\n`); // --json's stdout stays one object
+  const lost = (how, code, known) => Object.assign(new OrbitError(NO_ANSWER_WORDS(how, { run, reading: body.reading !== undefined }), { code, exitCode: 1 }), known && one.hold() && { hint: AGAIN_WORDS }); // no promise where the id can't be kept
+  const one = pressOf(body, tip);
+  /** → what the press made, null (nothing), or undefined (it can't be told). After a lost answer a `too_many_calls` says its line here, and the send's own words follow. */
+  const asked = (after = false) => mc.call('createTask', { press: one.press }, { timeoutMs: Math.min(SEND_MS, 15_000), ...(after && { overUse: 'throw' }) }).then((x) => (isMade(x, run) ? x : undefined), (e) => { if (after && isOverUse(e)) say(`orbit: ${e.message}`); return isTaskNotFound(e) ? null : undefined; }); // that 404 alone: not a missing function's, a proxy's page or the session's
+  const there = (x) => { say(`${x.taskId ?? x.runId} is there already (${x.state}): it was made by this send, whose answer was lost`); one.done(); return x; };
+  /** One request → its answer, or the error of an answer that never came; a refusal is thrown. */
+  const send = async () => {
+    try {
+      const x = await mc.call('createTask', { ...body, press: one.press }, { timeoutMs: SEND_MS });
+      return isMade(x, run) ? { x } : { how: "Mission Control's answer to the send can't be read", code: 'bad_answer' };
+    } catch (e) {
+      if (!isLost(e)) throw e; // the id stays kept: a wait or a wrong key says nothing of a send before this one
+      if (e.timedOut) return { how: `Mission Control didn't answer the send within ${Math.round(SEND_MS / 1000)} s`, code: e.code };
+      return { how: e.status > 0 ? `Mission Control can't say whether the send went through (${e.message})` : `Mission Control's answer to the send was lost on the way (${e.why})`, code: e.code };
+    }
+  };
+  let known = false;
+  if (one.again) {
+    const was = await asked();
+    if (was && !ENDED.includes(was.state)) return there(was);
+    if (was) one.fresh();
+    known = was !== undefined;
   }
-  if (!created?.taskId && !(run && created?.runId)) throw lost("Mission Control's answer to the send can't be read", 'bad_answer');
-  return created;
+  for (let n = 1; ; n++) {
+    const got = await send();
+    if (got.x?.already && one.again && ENDED.includes(got.x.state)) { one.fresh(); n = 0; continue; } // the question before it had no answer: the send brings what it would have said
+    if (got.x?.already) return there(got.x);
+    if (got.x) { one.done(); return got.x; }
+    const was = n === 1 ? await asked(true) : undefined;
+    if (was) return there(was);
+    known ||= was === null;
+    if (was !== null) throw lost(got.how, got.code, known);
+    say('no answer to the send, and nothing was made by it: sending once more');
+  }
 }
 /**
  * §93.15 (t-15023): a send with --secret, --only or --share whose answer doesn't hold readableBy.reading as sent. While Mission Control
@@ -484,7 +547,7 @@ async function createWith(mc, body, { run = false } = {}) {
  * caller's (takenBack for a task, the run's own words for a run).
  */
 function readingNotTaken(id, reading, created) {
-  if (!reading) return null;
+  if (!reading || created?.already) return null; // 104.11: a send found again was taken as sent; who may read it now may have been changed since
   const by = created?.readableBy;
   if (by && typeof by === 'object' && by.reading === reading.part.reading) return null;
   return new OrbitError(`${id} was made without ${reading.flag}: this station's Mission Control ignored it, so other people may read it`, { code: 'mc_too_old', exitCode: 1 });
@@ -560,6 +623,7 @@ const bundleOf = (b) => ({ size: b.size, tip: b.sha, mode: b.mode, ...(b.start &
 
 async function resume({ args, seat, mc, say }) {
   const taskId = String(args.resume);
+  const again = (e) => { if (isOverUse(e) || e.unconfirmed) e.hint = goOn(taskId, `orbit send --resume ${taskId}${spec.repoPath ? ` --repo ${spec.repoPath}` : ''}`, e); return gone(e); };
   const gone = (e) => noTaskError(e, taskId); // §90.6 (t-10255): the task's 404 (getTask, createUpload, confirmUpload) in its words
   const { task } = await mc.call('getTask', { taskId }).catch((e) => { throw gone(e); });
   if (task.createdBy?.seatId !== seat.seatId) throw new OrbitError(`task ${taskId} was created by ${task.createdBy?.seatId}, not by this seat`, { exitCode: 1 });
@@ -591,12 +655,12 @@ async function resume({ args, seat, mc, say }) {
       spec = { kind: 'ownrepo', project: { name: task.project.name, mode }, repoPath: root };
     }
   }
-  const dir = tmpDir('send');
+  const dir = sendDir();
   const file = join(dir, 'in.bundle');
   try {
     const bundle = buildBundle(spec, file, say);
-    const { upload } = await mc.call('createUpload', { taskId }).catch((e) => { throw gone(e); });
-    const { conf } = await uploadAndConfirm({ mc, taskId, upload, file, say }).catch((e) => { throw gone(e); });
+    const { upload } = await ofMade(mc, 'createUpload', taskId).catch((e) => { throw again(e); });
+    const { conf } = await uploadAndConfirm({ mc, taskId, upload, file, say }).catch((e) => { throw again(e); });
     const result = { orbiterId: task.assignedSeatId, title: task.title, stationId: task.stationId, spaceId: conf.task?.spaceId ?? task.spaceId ?? null, taskId, workBranch: task.workBranch, ...(layout2 && { layout: 2, baseBranch, line: task.project?.line ?? 'main' }), state: conf.task?.state ?? 'ready', resumed: true, bundle: bundleOf(bundle), base: { branch: baseBranch, sha: task.continues ? task.continues.base ?? null : bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(spec.refs?.fetchWarning && { fetchWarning: spec.refs.fetchWarning }), ...(conf.already && { already: true }), ...(task.continues && typeof task.continues === 'object' && { continues: task.continues }), task: conf.task }; // §96.4: base.sha is continues.base
     print(result, args);
     return 0;
@@ -1280,7 +1344,7 @@ export async function run(argv) {
     body = { kind: 'ownrepo', project };
   }
 
-  const dir = tmpDir('send');
+  const dir = sendDir();
   const file = join(dir, 'in.bundle');
   try {
     const bundle = buildBundle(spec, file, say);
@@ -1298,23 +1362,31 @@ export async function run(argv) {
         ...reading?.part, // §93.15
         assignedSeatId: orbiterId,
         reviewBy: args['review-by'] && args['review-by'] !== true ? String(args['review-by']) : null,
-      });
+      }, { tip: spec.kind === 'ownrepo' ? bundle.snapshotOf ?? bundle.start ?? bundle.sha : null });
     } catch (e) { throw withSendHints(e, { ...stack, space, orbiterId, cont, noSubject: !hasRepo && !hasSubject }); }
     const taskId = created.taskId;
     // §93.15 (t-15023, V1794): the reading first, before the upload and before --continue's check: other people may read the task meanwhile
     const notTaken = readingNotTaken(taskId, reading, created);
     if (notTaken) throw await takenBack(mc, notTaken, { taskId, ready: created.state === 'ready', flag: readingFlag(reading) });
-    const unfit = !created.upload?.url ? 'but minted no upload: it speaks a contract below 0.2' : !created.baseBranch ? 'without naming its base: it speaks a contract below 0.10.0' : null; // §14, §24
+    const unfit = !created.already && !created.upload?.url ? 'but minted no upload: it speaks a contract below 0.2' : !created.baseBranch ? 'without naming its base: it speaks a contract below 0.10.0' : null; // §14, §24
     if (unfit) throw await takenBack(mc, new OrbitError(`Mission Control created ${taskId} ${unfit}`, { code: 'mc_too_old' }), { taskId });
     // §96.8: an older createTask ignores continues: the task would start empty, so nothing is uploaded
     if (cont !== undefined && !(created.continues && typeof created.continues === 'object')) throw await takenBack(mc, withoutFiles(taskId, cont), { taskId });
-    say(`task ${taskId} created (sending); uploading in.bundle…`);
     let conf;
-    try {
-      ({ conf } = await uploadAndConfirm({ mc, taskId, upload: created.upload, file, say }));
-    } catch (e) {
-      e.hint = `${e.hint ? `${e.hint}. ` : ''}Task ${taskId} is still "sending": run orbit send --resume ${taskId}${root ? ` --repo ${root}` : ''} to upload again`;
-      throw e;
+    if (created.already && created.state !== 'sending') conf = { task: { state: created.state } }; // 104.11: its bundle was confirmed before the answer was lost
+    else {
+      say(`task ${taskId} ${created.already ? 'goes on' : 'created'} (sending); uploading in.bundle…`);
+      const resumeWith = `orbit send --resume ${taskId}${root ? ` --repo ${root}` : ''}`;
+      try {
+        const upload = created.upload ?? (await ofMade(mc, 'createUpload', taskId)).upload; // 104.11: a press found again brings none
+        ({ conf } = await uploadAndConfirm({ mc, taskId, upload, file, say }));
+      } catch (e) {
+        const now = created.already && e.code === 'invalid_state' ? await readOf(mc, taskId) : null;
+        if (now === null && created.already && e.code === 'invalid_state') e.unconfirmed = true; // it can't be told
+        if (now?.bundles?.in && now.state !== 'cancelled') conf = { task: now, already: true }; // 104.11: the other terminal with this command has finished it meanwhile
+        else e.hint = `${e.hint ? `${e.hint}. ` : ''}${goOn(taskId, resumeWith, e)}`;
+        if (!conf) throw e;
+      }
     }
     const result = { orbiterId, title, stationId, spaceId: conf.task?.spaceId ?? space ?? null, taskId, workBranch: created.workBranch, layout: 2, baseBranch: created.baseBranch, line: created.line, state: conf.task?.state ?? 'ready', bundle: bundleOf(bundle), base: { branch: created.baseBranch, sha: created.continues ? created.continues.base ?? null : bundle.sha, mode: bundle.mode }, ring: conf.ring ?? null, ...(refs?.fetchWarning && { fetchWarning: refs.fetchWarning }), ...(stack.touches && { touches: stack.touches }), ...(conf.already && { already: true }), ...(created.waitsOn && { waitsOn: created.waitsOn }), ...(progress.ringProgress && { ringProgress: true }), ...readingAnswer(created), task: conf.task }; // §96.4: base.sha is continues.base
     print(result, args);

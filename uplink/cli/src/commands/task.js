@@ -33,7 +33,7 @@ import { McError, OrbitError } from '../errors.js';
 import { claudeSessionId, isPlainMarked } from '../session.js';
 import { registerSession } from './session.js';
 import { openTask, editGroundTasks, patchTurn, accountPart, refreshContract, contractAtLeast, keepContract, GroundStateError, noteStartFailed, clearStartFailed, isUntracked } from '../ground-task.js';
-import { transcriptOf, prepareSpend, spendDone, blockSummary } from '../ground-spend.js';
+import { transcriptOf, prepareSpend, postWithSpend } from '../ground-spend.js';
 import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
 import { atLeast } from './inbox.js';
@@ -159,7 +159,7 @@ async function post(kind, args) {
   const mc = seatClient(seat);
   const contract = await mc.call('whoami', {}, { session: false }).then((w) => { keepContract(w?.contract); return w?.contract; }).catch(() => null);
   const spendOn = contractAtLeast(contract);
-  const prep = spendOn ? prepareSpend({ sid, transcript: transcriptOf(sid), waitMs: 10_000 }) : { fields: accountPart() };
+  const prep = spendOn ? prepareSpend({ sid, transcript: transcriptOf(sid), contract, waitMs: 10_000 }) : { fields: accountPart() };
   if (prep.unread && prep.unread !== 'no Claude session id') process.stderr.write(`spend: not read (${prep.unread})\n`);
   const body = {
     taskId: open.taskId, seatId: seat.seatId, kind, did: args.did.map(String),
@@ -167,17 +167,16 @@ async function post(kind, args) {
     ...prep.fields,
   };
   let res;
+  let sent;
   try {
-    res = await mc.call('postReport', body);
+    ({ res, sent } = await postWithSpend(prep, body, () => mc.call('postReport', body), { say: (line) => process.stderr.write(`${line}\n`) }));
   } catch (e) {
-    spendDone(prep, false);
     if (e instanceof McError && e.status === 409 && e.code === 'task_closed') {
       editGroundTasks((all) => { if (all[sid]?.taskId === open.taskId) delete all[sid]; });
       throw new OrbitError(`task ${open.taskId} is closed (done, or closed after 12 idle hours): orbit task start --title "…" for this request`);
     }
     throw e;
   }
-  spendDone(prep, true);
   const at = new Date().toISOString();
   editGroundTasks((all) => {
     if (all[sid]?.taskId !== open.taskId) return;
@@ -185,7 +184,6 @@ async function post(kind, args) {
     else all[sid].lastReportAt = at;
   });
   patchTurn(sid, { reportedAt: at });
-  const sent = prep.block ? blockSummary(prep.block) : null;
   if (args.json) console.log(JSON.stringify({ taskId: open.taskId, kind, reportId: res?.reportId ?? res?.id ?? null, ...(sent && { spendSent: sent }) }));
   else console.log(`${kind === 'final' ? `Task ${open.taskId} done` : `Reported on ${open.taskId}`}${sent ? ` (spend: ${sent.calls} call(s), ${sent.total} tokens)` : ''}.`);
   return 0;

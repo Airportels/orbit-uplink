@@ -245,10 +245,15 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
   `--repo <path> --project <name>` sends your repo: the line's tip on its remote as the shared base, plus your
   `HEAD` when it differs (your unpushed commits ride on the task, never on the shared base). A file over 95 MB in history, Git LFS,
   a pack over 500 MB or a shallow clone switch it to snapshot mode (one commit of the current tree), and it says so.
+  The bundle's folder (`$ORBIT_HOME/tmp/send-…`) goes when the send ends, in whatever way; what a send that was killed left there goes at a
+  send a day later, never the folder of a send that still runs, and nothing else.
 - Stacking your own tasks: `--after <taskId>` waits on one of your own tasks and starts from its work; `--touches a/,b/` names the
   folders a task writes, and a send that overlaps one of your busy tasks stacks after it (`waiting on t-NNNN`).
-- A send that fails after the task is created leaves it `sending`: `orbit send --resume <taskId>` finishes it. `orbit status` and
+- A send that fails after the task is created leaves it `sending`: `orbit send --resume <taskId>` finishes it, and the failure's hint
+  says so, also when Mission Control asked to wait at the upload or the confirm. `orbit status` and
   `orbit inbox` list such tasks with that command.
+- A send that got no answer (or was stopped) is found again by running the same command within a day: it asks Mission Control (from
+  0.30.0) for that very send first and sends only where nothing was made; after an answer, the same command is a new send.
 - `orbit pull <taskId>`: own-repo work arrives as a local branch `orbit/<taskId>` (snapshot work as patches on it); no-repo work as
   files under `--out`; a no-repo delivery with no files prints "nothing to bring home" and exits 0. Uplink never pushes to your
   origin. It brings home your own tasks only: a crewmate's run result or repo task is "another person's task" (exit 2); read it with
@@ -287,7 +292,8 @@ leaves it (`orbit statusline on` tries again).
   account signed in (from `.claude.json` in `CLAUDE_CONFIG_DIR` or your home folder, never printed). Never your folder, cost, or
   any text of the transcript: only those counts. Each call is counted once: what was sent is marked in Orbit's folder
   (`spend-mark.json`, `spend-pending.json`), a send that fails keeps its counts for the next one, and a session with tokens to send
-  but no meter change sends them at most once a minute. It never slows the line: the line never waits on the network, and a send
+  but no meter change sends them at most once a minute. From Mission Control 0.30.0 a send whose answer never came (the network, a closed
+  laptop) is kept under a name in `spend-out.json` and goes again under it with the next one, so Mission Control counts it once. It never slows the line: the line never waits on the network, and a send
   that fails is dropped (the next change sends).
 - **The file:** setup changes only the `statusLine` key in its text, every other byte as it was (0.21.16); only when it can't (a
   key written twice, say) does it rewrite the file whole, its indent, line ends and byte-order mark kept, after a copy of the file
@@ -313,6 +319,9 @@ leaves it (`orbit statusline on` tries again).
   passes them to `orbit usage --five-hour <0–1> --usage <0–1>`; Orbit's session-start block asks it to.
 - Orbit's folder holds `statusline.json` (on or off, your own status line), `usage.json` (the last figures) and
   `usage-send.json` (the last send), and from 0.21.13 `spend-mark.json`, `spend-pending.json` and `spend-send.json` (above).
+- **`spend-out.json`** holds the token counts that left and have had no answer yet, for each Claude session up to five blocks with a
+  name, a time and their days; they stay in `spend-pending.json` too until an answer comes. `orbit task report`, `orbit task done`, `orbit usage`
+  and the status line send them again by themselves. Delete neither file: without `spend-out.json` those counts are new again, and may be counted twice.
 
 ## Ground tasks: `orbit task` and the plugin's hooks
 

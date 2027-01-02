@@ -37,7 +37,7 @@ import { join } from 'node:path';
 import { orbitHome } from '../store.js';
 import { writeJsonAtomic, readJsonSoft } from '../usage.js';
 import { isUntracked, contractOf, contractAtLeast } from '../ground-task.js';
-import { prepareSpend, spendDone } from '../ground-spend.js';
+import { prepareSpend, postWithSpend, spendDone } from '../ground-spend.js';
 import { spendPendingOf, SPEND_MODEL_RE, SPEND_EFFORT_RE } from '../spend.js';
 
 const BIN = fileURLToPath(new URL('../../bin/orbit.js', import.meta.url));
@@ -270,20 +270,23 @@ export async function send(payloadText) {
     const body = { ...(hasUsage && { usage: payload.usage }), source: 'statusline' };
     const sid = typeof payload.claudeSessionId === 'string' && CLAUDE_SESSION_RE.test(payload.claudeSessionId) ? payload.claudeSessionId : null;
     if (sid) body.claudeSessionId = sid;
-    if (withSpend && sid && contractAtLeast(await contractOf(client))) { // §69.4: Mission Control 0.21.13 and later only
-      prep = prepareSpend({ sid, transcript: payload.transcript, waitMs: 0 });
+    const contract = withSpend && sid ? await contractOf(client) : null;
+    if (contractAtLeast(contract)) { // §69.4: Mission Control 0.21.13 and later only
+      prep = prepareSpend({ sid, transcript: payload.transcript, contract, waitMs: 0 });
       Object.assign(body, prep.fields);
       if (payload.runsOn && typeof payload.runsOn === 'object') body.runsOn = runsOnOfInput({ model: { id: payload.runsOn.servedModel }, effort: payload.runsOn.effort });
       if (!body.runsOn) delete body.runsOn;
     }
-    if (!body.usage && !body.spend) { spendDone(prep, false); return 0; } // nothing a post may carry alone
-    await client.call('postGroundUsage', body);
-    spendDone(prep, true);
+    const alone = (b) => Boolean(b.usage || b.spend || b.spendAgain); // what a post may carry alone
+    if (!alone(body)) return 0;
+    await postWithSpend(prep, body, () => client.call('postGroundUsage', body), { alone });
     mine({ result: 'sent', finishedAt: new Date().toISOString() });
   } catch (e) {
-    spendDone(prep, false);
     if (e instanceof McError && e.status === 404) mine({ result: 'mc_too_old', mcOldUntil: new Date(Date.now() + MC_OLD_MS).toISOString(), finishedAt: new Date().toISOString() });
     else mine({ result: 'failed', finishedAt: new Date().toISOString() });
+  } finally {
+    spendDone(prep, false); // nothing was sent, or it is seen to already: the lock goes
+    clearTimeout(timer);
   }
   return 0;
 }

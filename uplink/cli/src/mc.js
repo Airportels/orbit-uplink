@@ -49,7 +49,8 @@ const misrouteRetry = () => process.env.ORBIT_TEST_MISROUTE_RETRY === '1';
 /**
  * §75.4, §75.5 (Mission Control 0.22.1, Uplink 0.21.18): Mission Control counts each caller's calls per hour, and at a hard level it
  * answers a read call 429 `too_many_calls` (details { fn, count, level, scope: "fn" | "total", retryAt, retryAfterSec }, and a
- * Retry-After header). Uplink says so in one line and stops: exit 1, never a retry. Any other 429 (too_many_waiting, wake_too_soon,
+ * Retry-After header). Uplink says so in one line and stops: exit 1; a typed command
+ * waits a short wait out first, once (waitOnce below). Any other 429 (too_many_waiting, wake_too_soon,
  * tracker_too_soon) stays an McError as before, with the message as it came.
  */
 export const OVERUSE_CODE = 'too_many_calls';
@@ -78,6 +79,24 @@ let overUseStop = null;
  * retry. Without it (a module a test imports) the McError is thrown, its message the line.
  */
 export function onOverUse(fn) { overUseStop = typeof fn === 'function' ? fn : null; }
+
+/** §75.5 (R66-U2B): the longest wait that a command waits out by itself, in seconds; a longer one (the rest of the hour) stops it as before. */
+export const WAIT_MAX_S = 60;
+let oneWait = null; // { say, until: null | Promise, over } while this process may wait
+/** bin/orbit.js: the command was typed, so one `too_many_calls` that asks for WAIT_MAX_S at most is waited out, said in one line, and its call asked once more. null: never (hooks, the status line, orbit watch). */
+export function waitOnce(say) { oneWait = typeof say === 'function' ? { say, until: null, over: false } : null; }
+/** → true when the refused call may be asked once more: after the process's one wait, which calls refused side by side share. */
+async function waitedOut(e, header) {
+  const n = whole(e.details?.retryAfterSec) ?? whole(header);
+  if (!oneWait || oneWait.over || n === null || n > WAIT_MAX_S) return false;
+  const w = oneWait;
+  if (!w.until) {
+    w.say(`Mission Control asks to wait ${Math.max(1, n)} s: waiting, then asking once more`);
+    w.until = new Promise((r) => setTimeout(r, Math.max(1, n) * 1000 + 200)).then(() => { w.over = true; });
+  }
+  await w.until;
+  return true;
+}
 
 /** The resolver's 404 (§52.3 step 1: an identity that isn't the seat's, one body for unknown and foreign), not a task's 404. */
 export const UNKNOWN_IDENTITY = 'no such session identity on this seat';
@@ -165,12 +184,14 @@ export async function mcCall(fn, body, opts = {}) {
 
 /** The codes of a call that found nobody to talk to: Mission Control never saw it. A connection that broke isn't one of them. */
 const NEVER_LEFT = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'];
-async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
+/** `overUse: 'throw'`: a `too_many_calls` comes back as the McError, for a caller that has more to say than the line (a send whose answer was lost). */
+async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000, overUse = 'stop' } = {}) {
   const base = baseUrl ?? mcBaseUrl();
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
   let res;
   let text;
+  let waited = false; // R66-U2B
   for (let i = 0; ; i++) {
     try {
       res = await fetch(`${base}/${fn}`, {
@@ -196,6 +217,12 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
       err.why = why;
       throw err;
     }
+    if (res.status === 429 && !waited && oneWait) { // §75.5 (R66-U2B): a short wait of a typed command
+      let body = null;
+      try { body = JSON.parse(text); } catch { /* not JSON: no wait of Mission Control's */ }
+      const e = new McError(429, body?.error?.code, '', body);
+      if (isOverUse(e) && await waitedOut(e, res.headers.get('retry-after'))) { waited = true; continue; }
+    }
     if (!(misrouteRetry() && res.status === 200 && text === MISROUTED) || i >= MISROUTE_RETRIES) break;
     process.stderr.write(`# emulator misroute: ${fn} got the tick trigger's answer; sent again\n`);
     await new Promise((r) => setTimeout(r, 25));
@@ -208,9 +235,9 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
     const err = json?.error ?? {};
     const msg = err.message ?? (text ? text.slice(0, 200) : res.statusText);
     const e = new McError(res.status, err.code, `${fn}: ${msg}${err.code ? ` [${err.code}]` : ''} (HTTP ${res.status})`, json ?? text); // the code is in the message: hints and greps match it
-    if (isOverUse(e)) { // §75.5: the one line, and a stop (never a retry)
+    if (isOverUse(e)) { // §75.5: the one line, and a stop
       e.message = overUseLine(e.details, res.headers.get('retry-after'));
-      if (overUseStop) overUseStop(e);
+      if (overUseStop && overUse !== 'throw') overUseStop(e);
     }
     throw e;
   }

@@ -1,6 +1,6 @@
 {
   "name": "@airportels/orbit-cli",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Orbit Uplink: the `orbit` CLI for ground and cloud seats",
   "type": "module",
   "private": true,

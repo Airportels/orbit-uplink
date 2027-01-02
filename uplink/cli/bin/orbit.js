@@ -51,6 +51,9 @@ const COMMANDS = {
 /** §75.5: the commands that change a task or an item: after one, failing or not, every session's next orbit inbox asks (src/inbox-last.js). */
 const ASK_AGAIN = new Set(['send', 'answer', 'clear', 'close', 'steer', 'cancel']);
 
+/** §75.5 (R66-U2B): typed, and someone waits for the answer: a wait of up to a minute is waited out, once. Never a hook's, the status line's or the watch's. */
+const WAITS = new Set([...ASK_AGAIN, 'inbox', 'pull']);
+
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
 
   orbit setup [--station <s>] [--account <label>] [--config <file>] [--json]
@@ -166,7 +169,8 @@ Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json 
 Claude Code session's identity (0600); statusline.json (on or off, your own status line kept), usage.json (the saved usage) and
 usage-send.json (the last send) (0600); spend-mark.json and spend-pending.json (§69: what was read, what waits to be sent),
 ground-task.json (each session's open task), ground-turns/ and hook-skipped.json (the hooks') (0600);
-inbox-last/ (when each session last read its inbox: a time and a hash, no task) (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
+inbox-last/ (when each session last read its inbox: a time and a hash, no task) (0600); sends/ (a send that has no answer yet: a random
+id and a time under a hash, for a day) (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
 A slot key is shown once on the terminal (never stdout unless --key-to-stdout, never in --json, never on disk); paste it into the
 cloud environment's network secret for the Mission Control host (§15.6).
 The device never touches the factory: code travels as git bundles through Mission Control (no gh, no GitHub credential).
@@ -200,8 +204,9 @@ async function main(argv) {
     return 2;
   }
   const mod = await load();
-  // §75.5 (Uplink 0.21.18): Mission Control's 429 too_many_calls stops the command where the call was made: one line, exit 1, no retry
-  const { onOverUse } = await import('../src/mc.js');
+  // §75.5 (Uplink 0.21.18): Mission Control's 429 too_many_calls stops the command where the call was made: one line, exit 1
+  const { onOverUse, waitOnce } = await import('../src/mc.js');
+  if (WAITS.has(cmd)) waitOnce((line) => writeSync(2, `orbit: ${line}\n`)); // R66-U2B: a wait of a minute at most, once
   onOverUse((e) => { writeSync(2, `orbit: ${e.message}\n`); process.exit(1); });
   if ((ASK_AGAIN.has(cmd) && !mod.changesNothing?.(rest)) || cmd === 'watch') { // §91.3: a refused send (or its --help) writes nothing
     const { askAgain } = await import('../src/inbox-last.js');
@@ -210,7 +215,8 @@ async function main(argv) {
       process.on('exit', askAgain); // every other end: done, failed, or stopped by the 429 above
       // a signal's default action skips 'exit': end as it would (128 + its number), through 'exit', so a change Mission Control made is marked
       const { stopSignals } = await import('../src/watch.js');
-      for (const [sig, code] of stopSignals()) process.once(sig, () => process.exit(code));
+      // SIGHUP (a closed terminal) too: stopSignals names it on Windows alone, for the watch
+      for (const [sig, code] of new Map([...stopSignals(), ['SIGHUP', 129]])) process.once(sig, () => process.exit(code));
     }
   }
   const code = await mod.run(rest);

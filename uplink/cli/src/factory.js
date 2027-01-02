@@ -4,8 +4,8 @@
 // $ORBIT_HOME/tmp whose objects/info/alternates points at the user's repo, so no ref is created in the user's repo. `orbit pull`
 // reads `out.bundle` (refs/heads/work). The device holds no factory URL and no GitHub credential; nothing here pushes anywhere,
 // deletes a branch or touches the user's origin.
-import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdtempSync, rmSync, readFileSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { git, ORBIT_GIT_IDENTITY, isClean, currentBranch } from './git.js';
 import { orbitHome, ensureHome } from './store.js';
@@ -35,6 +35,43 @@ export function tmpDir(prefix) {
   return mkdtempSync(join(base, `${prefix}-`));
 }
 
+/** How long a folder that a send left behind stays (R66-U2D). */
+const SEND_LEFT_MS = 24 * 60 * 60 * 1000;
+const PID_TELLS_MS = 7 * SEND_LEFT_MS; // no send runs for a week: by then the number is another program's (R66-U2D-review)
+const SEND_DIR = /^send-[A-Za-z0-9]{6}$/; // tmpDir('send')'s names, and no other
+/** Does a running send hold this folder? Its `pid` names the process; a folder of an older Uplink has none and goes by its age alone. */
+function held(dir) {
+  let pid;
+  try { pid = Number(readFileSync(join(dir, 'pid'), 'utf8')); } catch { return false; }
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
+}
+/** What sends that were killed left in $ORBIT_HOME/tmp goes after a day: folders of that name alone, real ones (a link is left, and never followed). What can't be read or removed stays. */
+function clearOldSends(base, now) {
+  try {
+    if (!lstatSync(base).isDirectory()) return; // a link: what stands there may be another's
+    for (const name of readdirSync(base)) {
+      if (!SEND_DIR.test(name)) continue;
+      const dir = join(base, name);
+      try {
+        if (!lstatSync(dir).isDirectory()) continue;
+        const last = Math.max(...[dir, ...readdirSync(dir).map((f) => join(dir, f))].map((p) => lstatSync(p).mtimeMs));
+        const age = now - last;
+        if ((Math.abs(age) > SEND_LEFT_MS && !held(dir)) || age > PID_TELLS_MS) // a date to come: a clock set back since
+          rmSync(dir, { recursive: true, force: true });
+      } catch { /* the others still go */ }
+    }
+  } catch { /* they stay */ }
+}
+/** R66-U2D: the folder that a send builds its bundle in. It goes when the process ends, in whatever way ends it (§75.5's stop at a 429, a signal that bin/orbit.js hears); one that was killed outright, at a send a day later. */
+export function sendDir(now = Date.now()) {
+  clearOldSends(join(orbitHome(), 'tmp'), now);
+  const dir = tmpDir('send');
+  process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* a later send clears it */ } });
+  writeFileSync(join(dir, 'pid'), String(process.pid), { mode: 0o600 });
+  return dir;
+}
+
 /** The pre-push check (§6): any blob > 95 MB in the history of `rev`, Git LFS in use, a pack > 500 MB, or a shallow clone → snapshot. */
 export function prePushCheck(repoPath, rev = 'HEAD') {
   const reasons = [];
@@ -60,20 +97,22 @@ export function prePushCheck(repoPath, rev = 'HEAD') {
 }
 
 /** A throw-away repo that reads the user's objects through objects/info/alternates: refs/heads/base exists only here. */
-function alternatesRepo(repoPath) {
-  const dir = tmpDir('bundle');
+function alternatesRepo(repoPath, out) {
+  const dir = besideOut(out);
   git(dir, ['init', '-q']);
   const objects = resolve(repoPath, git(repoPath, ['rev-parse', '--git-path', 'objects']));
   writeFileSync(join(dir, '.git', 'objects', 'info', 'alternates'), objects + '\n');
   return dir;
 }
+/** R66-U2D-review: a throw-away repo's folder, in the folder of the bundle it makes: what ends a send's folder (sendDir) ends it too. */
+const besideOut = (out) => mkdtempSync(join(dirname(out), 'repo-'));
 
 /** §96.2, §96.3 (Uplink 0.23.0, t-14353; R42 2.3): the words of a no-repo task's root commit, its README.md and its message. They name
  *  nothing: no subject, no title (a subject is a label only, and a base is the task's own). */
 export const TASK_BASE_WORDS = "An Orbit task's base.";
 /** M1: a no-repo task's base as `in.bundle`: one orphan root commit holding README.md (TASK_BASE_WORDS) under refs/heads/base. */
 export function makeSubjectBundle({ out }) {
-  const dir = tmpDir('subject');
+  const dir = besideOut(out);
   try {
     git(dir, ['init', '-q']);
     const blob = git(dir, ['hash-object', '-w', '--stdin'], { input: `${TASK_BASE_WORDS}\n` });
@@ -101,7 +140,7 @@ export function makeSubjectBundle({ out }) {
 export function makeRepoBundle({ repoPath, mode, name, out, rev = 'HEAD', refs = null }) {
   if (!['full', 'snapshot'].includes(mode)) throw new OrbitError('mode must be full or snapshot', { exitCode: 2 });
   const head = git(repoPath, ['rev-parse', `${rev}^{commit}`]);
-  const dir = alternatesRepo(repoPath);
+  const dir = alternatesRepo(repoPath, out);
   try {
     if (refs) {
       let sha;
@@ -248,8 +287,4 @@ export function pullSubjectFromBundle({ bundle, taskId, outDir }) {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}
-
-export function cleanupTmp() {
-  rmSync(join(orbitHome(), 'tmp'), { recursive: true, force: true });
 }

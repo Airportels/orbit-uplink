@@ -164,7 +164,7 @@ async function sideLists(mc, seat, { all, contract }) {
  * `cut`, the lists Mission Control cut (§93.13); `deliveredSince`, the time delivered tasks were asked from, or null (§68.9); and
  * `whole`, false when something could not be read (§75.5: such a run isn't kept).
  */
-export async function fetchInbox(seat, { limit = 50, all = false, old = false } = {}) {
+export async function fetchInbox(seat, { limit = 50, all = false, old = false, short = false } = {}) {
   const mc = seatClient(seat);
   // §68.5 and §68.9: which way to read the tasks and their detail; never fails the inbox (null reads as below 0.21.8)
   const contract = await mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null);
@@ -176,7 +176,7 @@ export async function fetchInbox(seat, { limit = 50, all = false, old = false } 
   const recentCancel = (t) => t.state === 'cancelled' && Date.now() - Date.parse(t.cancel?.at ?? '') <= RECENT_CANCEL_MS; // §53.8
   if (!all) tasks = tasks.filter((t) => t.state !== 'closed' && (t.state !== 'cancelled' || recentCancel(t)));
   tasks = tasks.slice(0, limit);
-  const details = atLeast(contract, DIGESTS_MIN_CONTRACT) ? await digestsOf(mc, tasks) : await viaGetTask(mc, tasks);
+  const details = atLeast(contract, DIGESTS_MIN_CONTRACT) ? await digestsOf(mc, tasks, { short }) : await viaGetTask(mc, tasks);
   const rows = tasks.map((t, i) => {
     const d = details[i];
     const side = t.createdBy?.seatId === seat.seatId ? 'created' : t.assignedSeatId !== seat.seatId && t.alsoReportTo?.seatId === seat.seatId ? 'reported' : 'assigned'; // §73.2: a run's result
@@ -209,11 +209,11 @@ const viaGetTask = (mc, tasks) => Promise.all(tasks.map((t) => mc.call('getTask'
  * answered { taskId, error } (§90.6) and null where it answered nothing for it. A chunk Mission Control refused (a system slot's 403 system_slot, a 5xx) is read
  * task by task with getTask instead, so its rows look as they did before 0.21.8 (t-1371 N5).
  */
-async function digestsOf(mc, tasks) {
+async function digestsOf(mc, tasks, { short = false } = {}) {
   const out = [];
   for (let i = 0; i < tasks.length; i += DIGESTS_MAX) {
     const part = tasks.slice(i, i + DIGESTS_MAX);
-    const r = await mc.call('getTaskDigests', { taskIds: part.map((t) => t.id) }).then((x) => x, () => null);
+    const r = await mc.call('getTaskDigests', { taskIds: part.map((t) => t.id), ...(short && { short: true }) }).then((x) => x, () => null);
     if (r === null) { out.push(...(await viaGetTask(mc, part))); continue; }
     const digests = Array.isArray(r?.digests) ? r.digests : [];
     part.forEach((t, j) => { const d = digests[j]; out.push(d?.error ? UNREAD : d && d.task?.id === t.id ? d : null); });
@@ -353,7 +353,7 @@ export async function run(argv) {
   }
   const askedAt = key ? startAsking() : null; // before the first call: a ring while this run reads is later than it
   const [fetched, items] = await Promise.all([
-    fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all), old: Boolean(args.old) }),
+    fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all), old: Boolean(args.old), short: !args.json }), // §68.5 (R66-U2B): only --json prints the briefs
     fetchItems(args, { fyi: Boolean(args.fyi), limit: itemsLimit, runs }),
   ]);
   const order = bySession(fetched, items.items, seat); // §52.7
