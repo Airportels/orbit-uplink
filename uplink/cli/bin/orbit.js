@@ -48,6 +48,9 @@ const COMMANDS = {
   hook: () => import('../src/commands/hook.js'), // §70.3: the plugin's three hooks (not in the help)
 };
 
+/** §75.5: the commands that change a task or an item: after one, failing or not, every session's next orbit inbox asks (src/inbox-last.js). */
+const ASK_AGAIN = new Set(['send', 'answer', 'clear', 'close', 'steer', 'cancel']);
+
 const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Uplink
 
   orbit setup [--station <s>] [--account <label>] [--config <file>] [--json]
@@ -113,6 +116,9 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
                                                        A parked run (§83) says where: parked at 'Wait until deploying is Off' since 14:02
   orbit run <runId> [--json]                           one run: where it works, its settings, its steps, its result and landing
   orbit inbox [--json] [--all] [--fyi] [--no-runs]     my finished Formation runs' results, then my open items (most urgent first; FYIs with --fyi), then my tasks, newest first, with their latest report
+                                                       [--old] [--fresh]: --old lists delivered tasks with no change in 14 days too; --fresh asks again within a minute
+                                                       (without it, a second run of the same session within a minute asks nothing and says so, unless a ring,
+                                                       a watch or a send came between)
   orbit answer <itemId> [<optionId | "text">] [--as-owner | --take-over]
                                                        answer one of my items (answerItem, §20): a go's option, a decision's option or text, an action done;
                                                        a note on its task, and the seat is rung. Yours to run: a session answers only when you tell it to
@@ -159,7 +165,8 @@ const HELP = `orbit ${UPLINK_VERSION} (contract ${CONTRACT_VERSION}): Orbit Upli
 Files: $ORBIT_HOME (default ${HOME_WORDS}): config.json, person.json, seat.json (all 0600); sessions/<Claude session id>.json, this
 Claude Code session's identity (0600); statusline.json (on or off, your own status line kept), usage.json (the saved usage) and
 usage-send.json (the last send) (0600); spend-mark.json and spend-pending.json (§69: what was read, what waits to be sent),
-ground-task.json (each session's open task), ground-turns/ and hook-skipped.json (the hooks') (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
+ground-task.json (each session's open task), ground-turns/ and hook-skipped.json (the hooks') (0600);
+inbox-last/ (when each session last read its inbox: a time and a hash, no task) (0600); tmp/ for bundles in flight. Env: ORBIT_MC_URL, CLAUDE_CODE_SESSION_ID (set by Claude Code).
 A slot key is shown once on the terminal (never stdout unless --key-to-stdout, never in --json, never on disk); paste it into the
 cloud environment's network secret for the Mission Control host (§15.6).
 The device never touches the factory: code travels as git bundles through Mission Control (no gh, no GitHub credential).
@@ -196,6 +203,16 @@ async function main(argv) {
   // §75.5 (Uplink 0.21.18): Mission Control's 429 too_many_calls stops the command where the call was made: one line, exit 1, no retry
   const { onOverUse } = await import('../src/mc.js');
   onOverUse((e) => { writeSync(2, `orbit: ${e.message}\n`); process.exit(1); });
+  if ((ASK_AGAIN.has(cmd) && !mod.changesNothing?.(rest)) || cmd === 'watch') { // §91.3: a refused send (or its --help) writes nothing
+    const { askAgain } = await import('../src/inbox-last.js');
+    askAgain(); // for one that is killed outright; a watch that is still arming: the inbox run beside it asks (its armed line comes later)
+    if (cmd !== 'watch') { // the watch writes its own marks, when it is armed and at a ring, and has its own signal handlers
+      process.on('exit', askAgain); // every other end: done, failed, or stopped by the 429 above
+      // a signal's default action skips 'exit': end as it would (128 + its number), through 'exit', so a change Mission Control made is marked
+      const { stopSignals } = await import('../src/watch.js');
+      for (const [sig, code] of stopSignals()) process.once(sig, () => process.exit(code));
+    }
+  }
   const code = await mod.run(rest);
   return typeof code === 'number' ? code : 0;
 }

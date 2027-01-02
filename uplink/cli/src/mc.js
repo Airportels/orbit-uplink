@@ -8,6 +8,8 @@
 // marked so later calls go plain at once, and §52.7's line is printed once; groundSession's ops get it as their error instead. At
 // most three calls, never a loop. listTasks answers { tasks, session } with `session` and a bare array without (t-0416's pin): the
 // callers always get the array.
+// §68.9 (Uplink 0.24.0, R66-A4a review): serverNow() is Mission Control's clock: the Date of its last answer (to the second), moved on by
+// this device's clock since; this device's clock while no answer had one. A cut by updatedAt (Mission Control's stamp) is reckoned with it.
 import { McError, OrbitError } from './errors.js';
 import { readConfig, readSeat, isGroundSeat } from './store.js';
 import { SESSION_CALLS, PERSON_SESSION_CALLS, sessionIn, applySessionOut, dropBinding, writeBinding, OTHER_SEAT_LINE } from './session.js';
@@ -16,6 +18,11 @@ import { SESSION_CALLS, PERSON_SESSION_CALLS, sessionIn, applySessionOut, dropBi
 export const consoleOrigin = () => String(process.env.ORBIT_CONSOLE_URL || 'https://airportels-orbit.web.app').replace(/\/+$/, '');
 /** A task's page in the Console (t-15469). */
 export const consoleTaskUrl = (taskId) => `${consoleOrigin()}/tasks/${taskId}`;
+
+/** §68.9: Mission Control's clock as last read ({ ms, at }), or null; see serverNow. */
+let serverClock = null;
+/** §68.9: Mission Control's now in ms (the Date of its last answer, plus the time this device's clock has run since), else Date.now(). */
+export const serverNow = () => (serverClock ? serverClock.ms + (Date.now() - serverClock.at) : Date.now());
 
 export function mcBaseUrl(config = readConfig()) {
   const u = process.env.ORBIT_MC_URL || config.mcUrl;
@@ -193,6 +200,8 @@ async function rawCall(fn, body, { token, baseUrl, timeoutMs = 15000 } = {}) {
     process.stderr.write(`# emulator misroute: ${fn} got the tick trigger's answer; sent again\n`);
     await new Promise((r) => setTimeout(r, 25));
   }
+  const date = Date.parse(res.headers.get('date') ?? ''); // §68.9: Mission Control's clock (serverNow)
+  if (Number.isFinite(date)) serverClock = { ms: date, at: Date.now() };
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
   if (!res.ok) {

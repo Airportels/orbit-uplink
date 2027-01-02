@@ -120,6 +120,8 @@ orbit unpause <orbiterId> [--json]                    unpause it: it takes work 
 orbit inbox [--json] [--all] [--fyi] [--no-runs]      your open items first (most urgent first), then your tasks, newest first
                                                       --no-runs: no Formation run results or landings (a cheaper read when you need only
                                                       your tasks); read it once per ring, never on a timer
+                                                      [--old] [--fresh]: --old lists delivered tasks with no change in
+                                                      14 days too; --fresh asks again within a minute
 orbit answer <itemId> [<optionId | "text">]           answer one of your items; a note on its task, and the seat is rung
 orbit clear <itemId>                                  clear one of your items (an action, wake, alert or FYI)
 orbit pull <taskId> [--repo <path>] [--out <dir>]     bring the work home (your own tasks: another person's is read with orbit task show)
@@ -187,6 +189,9 @@ recycled, behind on Uplink). Items need `orbit login`; a seat key can't read the
 - `orbit inbox`: your open items (FYIs only with `--fyi`) above your tasks, the most urgent first: an item whose task is blocked, then
   go and decision, then action, then wake and alert. Each item shows its id, kind, task, title, who raised it, why, what it blocks,
   and its options with the recommended one first (marked `*`), then the command that closes it.
+  Delivered tasks with no change in 14 days are left out, and a line says so; `--old` lists them too. A second run of the same
+  session within a minute asks nothing and prints one line. It never says that nothing is new: wait with `orbit watch` (the one that
+  is armed, or arm one and run `orbit inbox` once after its armed line), or use `--fresh` to ask now. After a ring the inbox always asks.
 - `orbit answer <itemId> <optionId | "text">`: a word that is one of the item's option ids is sent as the option, anything else as
   text (only where the item allows text). `--option` / `--text` force one. An action takes no answer (`orbit answer <itemId>` =
   done). Your answer becomes a note on the task, a blocked task of yours is readied again, and its Orbiter is rung.

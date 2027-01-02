@@ -10,12 +10,17 @@
 // exit 2, before the seat is read. A watch is how a session waits for its ring (never a timer that re-reads the inbox).
 // §75.6 (Uplink 0.21.18): a `progress` ring exits it like any other, and its line names `progress` (ringLine). A watch makes no read
 // call (mintRtdbToken and groundSession's touch are never refused as over-use, §75.4), and an error exits it: never a loop of retries.
+// §75.5 (Uplink 0.24.0, R66-A4a): when it starts (bin/orbit.js), when it is armed, and at a ring, it writes the mark "ask again"
+// (src/inbox-last.js), the last two before it prints their line, so the inbox read after any of them always asks. Without --since it
+// listens from this session's kept inbox read when that is earlier than its start and still holds (heldFrom): an inbox run before the
+// watch's first mark may be answered short, and a report that came after the read it was answered from then rings this watch.
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from '../args.js';
 import { requireSeat, orbitHome, writeConfig, readConfig, ensureHome } from '../store.js';
 import { watchForRing } from '../watch.js';
 import { keepAwakeWords } from '../platform.js';
+import { askAgain, heldFrom } from '../inbox-last.js';
 import { writeFileSync, chmodSync, writeSync } from 'node:fs';
 
 const SKEW_MS = 2000; // clocks differ a little between Mission Control and this device
@@ -104,10 +109,12 @@ export async function run(argv) {
     process.exit(2);
   }
   const startedAt = Date.now();
-  const fallback = startedAt - SKEW_MS;
+  // §75.5: without --since, from this session's kept inbox read too while it holds (read once the identity is known, just before the
+  // listener starts), so a report after that read rings even when the inbox was answered short before this watch was armed
+  const fallback = () => Math.min(startedAt, heldFrom() ?? Infinity) - SKEW_MS;
   // §52.7: `last` is the identity's own mark, known once mintRtdbToken has named the identity
-  const sinceMs = args.since === 'last' ? (identity) => lastRingAt(identity) ?? fallback
-    : args.since && args.since !== true ? Date.parse(String(args.since)) || fallback : fallback;
+  const sinceMs = args.since === 'last' ? (identity) => lastRingAt(identity) ?? fallback()
+    : args.since && args.since !== true ? Date.parse(String(args.since)) || fallback() : () => fallback();
   const timeoutMs = timeout.seconds * 1000;
   const say = (m) => { if (!args.quiet) writeSync(1, m + '\n'); };
   const awake = keepAwakeWords(); // §37 W20: the platform's words (darwin's as before; win32's Settings path)
@@ -120,7 +127,10 @@ export async function run(argv) {
       seat,
       sinceMs,
       timeoutMs,
-      onArmed: (identity, since) => say(`armed: watching /rings/${seat.seatId}${identity ? ` as ${identity.isDefault ? 'default' : identity.name}` : ''} since ${new Date(since).toISOString()}${timeoutMs ? ` (timeout ${timeoutMs / 1000} s)` : ''}. ${awake}`),
+      onArmed: (identity, since) => {
+        askAgain(); // §75.5: before the line
+        say(`armed: watching /rings/${seat.seatId}${identity ? ` as ${identity.isDefault ? 'default' : identity.name}` : ''} since ${new Date(since).toISOString()}${timeoutMs ? ` (timeout ${timeoutMs / 1000} s)` : ''}. ${awake}`);
+      },
       onStatus: (s) => { if (process.env.ORBIT_DEBUG) process.stderr.write(`[watch] ${s} ${new Date().toISOString()}\n`); },
     });
   } catch (e) {
@@ -130,6 +140,7 @@ export async function run(argv) {
     process.exit(code);
   }
   rememberRing(ring, ring.identity); // §52.7: only this identity's mark moves (another identity's ring never reached here)
+  askAgain(); // §75.5: before the line
   const out = { reason: ring.reason, ref: ring.ref };
   if (args.json) writeSync(1, JSON.stringify({ ...out, at: ring.at, from: ring.from, id: ring.id, ...(ring.gs && { gs: ring.gs }) }) + '\n');
   else writeSync(1, ringLine(ring, out));

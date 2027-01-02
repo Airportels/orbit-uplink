@@ -1,6 +1,6 @@
 ---
 description: Orbit inbox — the items waiting for me (questions from orbiters, alerts), then my tasks (created and assigned), newest first, with their latest report
-argument-hint: [--all] [--fyi] [--no-runs] [--json]
+argument-hint: [--all] [--fyi] [--no-runs] [--json] [--old] [--fresh]
 allowed-tools: Bash(orbit inbox:*), PowerShell(orbit.cmd inbox:*), Bash(orbit pull:*), PowerShell(orbit.cmd pull:*)
 ---
 
@@ -17,6 +17,8 @@ Run `orbit inbox $ARGUMENTS` with the Bash tool, or the PowerShell tool when Cla
 If the items line says they are not shown (no sign-in), tell the user to run `orbit login`.
 
 **Once per ring, never on a timer.** A session that waits for its Orbiters waits with `orbit watch` (the orbit-watch skill) and runs `orbit inbox` once for each ring, or when the user asks. Never re-run it on a timer or in a loop. Add `--no-runs` when only the tasks and items are needed: it leaves out the Formation run results and landings (the costly read) and says so in one line. When it prints `run results: not all read (page N: …)`, the run rows shown are the ones read before that page: say so, and run `orbit inbox` again later if the user wants the rest.
+
+When it prints "Nothing asked", tell the user that the inbox was read less than a minute ago. It does not mean that nothing is new. Don't run it again: if `orbit watch` is running, wait for its ring; if not, arm it, and once it prints its `armed:` line, run `orbit inbox` once. Use `--fresh` only when the user asks for it now, or once when another agent of this session read it and you have not seen that answer.
 
 For the tasks:
 

@@ -1,4 +1,4 @@
-// orbit inbox [--json] [--limit N] [--all] [--fyi] [--items-limit N] [--station s]: my open items first (CONTRACT §20, v0.8.0:
+// orbit inbox [--json] [--limit N] [--all] [--old] [--fresh] [--fyi] [--no-runs] [--items-limit N] [--station s]: my open items first (CONTRACT §20, v0.8.0:
 // listItems with the person token, in Mission Control's order: a blocked task's item, then go and decision, then action, then wake
 // and alert; FYIs only with --fyi), then the tasks I created and the tasks assigned to me, newest first, with their latest report.
 // Without a sign-in (orbit login) the tasks still show and the items line says why they could not be read. `--json` prints
@@ -28,10 +28,25 @@
 // names open states only (neither closed nor cancelled), and the bare array can't say it was cut. From 0.25.0 (whoami's contract) a
 // query that answers exactly that many rows is named: "tasks assigned to me: only the newest 500 are listed" (cutLines), above the
 // tasks; --json adds `cut: [{ list, cap }]` when there is one. `orbit status` says the same of its lists (its lists name open states).
+// §68.9 (Uplink 0.24.0, R66-A4a): from 0.25.0 a ground seat, without --all, asks its three lists in one question (listTasks with none of
+// assignedTo, createdBy, reportedTo: 93.13), three times: the open states without `delivered`; `delivered` changed in the last 14 days;
+// `cancelled` changed in the last 24 h, both reckoned from Mission Control's clock (serverNow: updatedAt is its stamp, so a device whose
+// clock runs ahead never leaves a fresh task out). The first is answered before the other two are sent, so a task that is delivered or
+// cancelled in between is in one of the answers. A line after the tasks says that older delivered ones weren't asked for (OLD_LINE), and --json gives
+// the time as `deliveredSince`. --old puts `delivered` back among the open states (two calls, no line). Mission Control cuts each side
+// by itself before it joins them, so 93.15's lines count a side's rows by the rows' own fields. Below 0.25.0, with --all, and for a
+// seat that is no ground seat, the calls are as before and --old changes nothing.
+// §75.5 (Uplink 0.24.0, R66-A4a): a second run of the same session within a minute, asking the very same, makes no call, prints
+// askedLine alone and exits 0 (src/inbox-last.js: what is kept, and what makes a run ask all the same: a ring, `orbit watch` armed, a
+// command that changes a task). --fresh asks; --json always asks, and neither reads nor writes what is kept; nor does a seat that is no
+// ground seat (its rings are its doorbell's, which never reach this device's files). A run that didn't get
+// everything isn't kept, so the next one asks: the items (but for a device with no sign-in), the run results, a task's detail, the
+// results reported to this seat, or whoami (without it that list isn't asked for).
 import { parseArgs } from '../args.js';
-import { readBinding, claudeSessionId } from '../session.js';
+import { readBinding, claudeSessionId, sessionIn } from '../session.js';
 import { requireSeat, readPerson, isGroundSeat } from '../store.js';
-import { seatClient, personClient } from '../mc.js';
+import { seatClient, personClient, mcBaseUrl, serverNow } from '../mc.js';
+import { askedAgo, keepAsked, keyOf, marksNow, startAsking } from '../inbox-last.js';
 import { getIdToken } from '../auth.js';
 import { stationFor } from './seat.js';
 import { formatItems, formatResults, formatLandings, isRunResult, isLanding, listMyItems, listRunFyis, runsErrorLine, withItemHints } from '../items.js';
@@ -43,6 +58,8 @@ import { formatItems, formatResults, formatLandings, isRunResult, isLanding, lis
 // shows without --all, so a `cancelled` ring's task can be read. A task's newest `steer:` note is shown whole (up to 4,007 code points:
 // never clipped, V201).
 const RECENT_CANCEL_MS = 24 * 60 * 60 * 1000;
+const DELIVERED_DAYS = 14; // §68.9 (Uplink 0.24.0)
+const DELIVERED_MS = DELIVERED_DAYS * RECENT_CANCEL_MS;
 const SEEN_MS = 2000;
 
 // §68.5 (Uplink 0.21.8, t-1346): from Mission Control 0.21.8 (whoami's `contract`, asked beside the two listTasks calls) the listed
@@ -75,39 +92,84 @@ export const CUT_MIN_CONTRACT = '0.25.0';
 export const capOf = (states) => (Array.isArray(states) && states.length > 0 && states.every((x) => !['closed', 'cancelled'].includes(x)) ? 2000 : 500);
 /** 93.15's words for one list that has exactly its cap of rows. Pure. */
 export const cutLine = ({ list, cap }) => `${list}: only the newest ${cap.toLocaleString('en-US')} are listed`;
-/** The cut lists of `answers` (each { list, states, rows }): those with exactly their cap of rows, each list once. Pure. */
-export function cutsOf(answers) {
+/**
+ * The cut lists of `answers` (each { list, states, rows }): those with exactly their cap of rows, each list once. `orMore`: at the cap
+ * or more, for sideRows' counts of a joined answer (§68.9). A query's own rows go over the cap only where Mission Control cuts none
+ * (below 0.25.0; status reads no version), so without it such a list is not named. Pure.
+ */
+export function cutsOf(answers, { orMore = false } = {}) {
   const out = [];
   for (const a of answers) {
     const cap = capOf(a.states);
-    if (a.rows === cap && !out.some((c) => c.list === a.list)) out.push({ list: a.list, cap });
+    if ((orMore ? a.rows >= cap : a.rows === cap) && !out.some((c) => c.list === a.list)) out.push({ list: a.list, cap });
   }
   return out;
 }
+/**
+ * §68.9 (Uplink 0.24.0): the three sides of one joined answer → [{ list, states, rows }] for cutsOf, `rows` counted by the rows' own
+ * fields (a row can count for two sides); `prefix` goes before the lists' names. Pure.
+ */
+const sideRows = (rows, seatId, states, prefix = '') => [
+  ['tasks assigned to me', (t) => t.assignedSeatId === seatId],
+  ['tasks I sent', (t) => t.createdBy?.seatId === seatId],
+  ['run results reported to me', (t) => t.alsoReportTo?.seatId === seatId],
+].map(([list, mine]) => ({ list: `${prefix}${list}`, states, rows: rows.filter(mine).length }));
+/** §68.9: the line after the tasks when delivered ones were asked for by time: what was not asked, never that there are any. */
+export const OLD_LINE = `delivered tasks with no change in ${DELIVERED_DAYS} days: not listed; orbit inbox --old lists them (--limit <n> for more rows)`;
 const rowsIn = (x) => (Array.isArray(x) ? x.length : Array.isArray(x?.tasks) ? x.tasks.length : 0);
 const tasksOf = (x) => (Array.isArray(x) ? x : x?.tasks ?? []);
 const latest = (reports) => [...(reports ?? [])].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
 const when = (iso) => (iso ? iso.replace('T', ' ').slice(0, 16) + 'Z' : '');
 
-export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
-  const mc = seatClient(seat);
-  // §68.5 and §68.9: which way to read the tasks and their detail; never fails the inbox (null reads as below 0.21.8)
-  const contract = await mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null);
+/**
+ * §68.9 (Uplink 0.24.0): the seat's three lists in one question, from Mission Control 0.25.0 → { lists, cut, deliveredSince } (null with
+ * `old`). The open states first, the rest once they are answered: a task that moves on in between is in the later answer.
+ */
+async function threeLists(mc, seat, { old }) {
+  const ago = (ms) => new Date(serverNow() - ms).toISOString(); // Mission Control's clock, as updatedAt
+  const open = { states: OPEN_STATES.filter((s) => old || s !== 'delivered') };
+  const later = [
+    ...(old ? [] : [{ states: ['delivered'], updatedSince: ago(DELIVERED_MS) }]),
+    { states: ['cancelled'], updatedSince: ago(RECENT_CANCEL_MS), prefix: 'cancelled ' },
+  ];
+  const lists = [await mc.call('listTasks', open)];
+  lists.push(...(await Promise.all(later.map(({ states, updatedSince }) => mc.call('listTasks', { states, updatedSince }))))); // last: a task's later copy is the one kept
+  const cut = cutsOf([open, ...later].flatMap(({ states, prefix }, i) => sideRows(tasksOf(lists[i]), seat.seatId, states, prefix)), { orMore: true });
+  return { lists, cut, deliveredSince: old ? null : later[0].updatedSince };
+}
+
+/** The lists as they are asked below 0.25.0, with --all, and by a seat that is no ground seat → { lists, cut, lost } (lost: a list failed). */
+async function sideLists(mc, seat, { all, contract }) {
   const bounded = !all && atLeast(contract, CANCELS_MIN_CONTRACT); // §68.9
   const states = all ? {} : { states: [...(bounded ? OPEN_STATES : INBOX_STATES)] };
   const since = bounded ? { states: ['cancelled'], updatedSince: new Date(Date.now() - RECENT_CANCEL_MS).toISOString() } : null;
   // §73.2: asked on every read from 0.21.15 (the contract names it beside the two lists), by a ground seat only: alsoReportTo is
   // always { kind: "ground" }, so an Orbiter's seat is never reported to and the call would be a read for nothing (t-2242)
   const reported = isGroundSeat(seat) && atLeast(contract, REPORTED_MIN_CONTRACT);
+  let lost = false;
   const lists = await Promise.all([
     mc.call('listTasks', { assignedTo: 'me', ...states }),
     mc.call('listTasks', { createdBy: 'me', ...states }),
     ...(since ? [mc.call('listTasks', { assignedTo: 'me', ...since }), mc.call('listTasks', { createdBy: 'me', ...since })] : []),
-    ...(reported ? [mc.call('listTasks', { reportedTo: 'me', ...states }).catch(() => [])] : []), // never fails the inbox
+    ...(reported ? [mc.call('listTasks', { reportedTo: 'me', ...states }).catch(() => { lost = true; return []; })] : []), // never fails the inbox
   ]);
   // §93.13: which query was cut (exactly its cap of rows), from 0.25.0
   const asked = [['tasks assigned to me', states.states], ['tasks I sent', states.states], ...(since ? [['cancelled tasks assigned to me', since.states], ['cancelled tasks I sent', since.states]] : []), ...(reported ? [['run results reported to me', states.states]] : [])];
   const cut = atLeast(contract, CUT_MIN_CONTRACT) ? cutsOf(asked.map(([list, st], i) => ({ list, states: st, rows: rowsIn(lists[i]) }))) : [];
+  return { lists, cut, lost };
+}
+
+/**
+ * The tasks the inbox lists, newest first, each { task, latestReport, notes, steer?, side, unread? }. Beside the rows (not enumerable):
+ * `cut`, the lists Mission Control cut (§93.13); `deliveredSince`, the time delivered tasks were asked from, or null (§68.9); and
+ * `whole`, false when something could not be read (§75.5: such a run isn't kept).
+ */
+export async function fetchInbox(seat, { limit = 50, all = false, old = false } = {}) {
+  const mc = seatClient(seat);
+  // §68.5 and §68.9: which way to read the tasks and their detail; never fails the inbox (null reads as below 0.21.8)
+  const contract = await mc.call('whoami', {}).then((w) => w?.contract ?? null, () => null);
+  const joined = !all && isGroundSeat(seat) && atLeast(contract, CUT_MIN_CONTRACT); // 93.13
+  const { lists, cut, deliveredSince = null, lost = false } = await (joined ? threeLists(mc, seat, { old }) : sideLists(mc, seat, { all, contract }));
   const byId = new Map();
   for (const t of lists.flatMap(tasksOf)) byId.set(t.id, t);
   let tasks = [...byId.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id < b.id ? 1 : -1));
@@ -120,7 +182,8 @@ export async function fetchInbox(seat, { limit = 50, all = false } = {}) {
     const side = t.createdBy?.seatId === seat.seatId ? 'created' : t.assignedSeatId !== seat.seatId && t.alsoReportTo?.seatId === seat.seatId ? 'reported' : 'assigned'; // §73.2: a run's result
     return { task: d?.task ?? t, latestReport: d?.latestReport ?? null, notes: d?.notes ?? 0, ...(d?.steer && { steer: d.steer }), side, ...(d === UNREAD && { unread: true }) }; // §90.6
   });
-  Object.defineProperty(rows, 'cut', { value: cut, enumerable: false }); // §93.13: the lists that were cut (not a row)
+  const whole = contract !== null && !lost && !rows.some((r) => r.unread);
+  for (const [k, value] of Object.entries({ cut, deliveredSince, whole })) Object.defineProperty(rows, k, { value, enumerable: false }); // not rows
   return rows;
 }
 
@@ -174,7 +237,7 @@ export async function fetchItems(args, { fyi = false, limit = 50, runs = true } 
       listMyItems(mc, stationId, { fyi, limit }),
       runs ? listRunFyis(mc, stationId).catch(() => null) : null, // §56.9 R19, §73.7: never fails the items; §74.4.1: none with --no-runs
     ]);
-    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results: fyis?.results ?? null, landings: fyis?.landings ?? null, ...(fyis?.error && { runsError: fyis.error }), ...skipped };
+    return { items: r.items ?? [], handles: r.handles ?? {}, more: Boolean(r.next), results: fyis?.results ?? null, landings: fyis?.landings ?? null, ...(fyis?.error && { runsError: fyis.error }), ...(runs && !fyis && { runsLost: true }), ...skipped };
   } catch (e) {
     withItemHints(e);
     return { items: null, error: { code: e.code ?? 'error', message: e.message, ...(e.hint && { hint: e.hint }) }, ...skipped };
@@ -237,7 +300,7 @@ export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {})
     const who = side === 'created' ? `→ ${t.assignedSeatId}` : side === 'reported' ? '← the run' : `← ${t.createdBy?.seatId ?? '?'}`;
     const what = side === 'reported' || t.kind === 'formation' ? `result of run ${t.formation?.runId ?? '?'}${t.repo ? ` (${t.repo})` : ''}` : t.kind === 'norepo' ? 'no repo' : `project ${t.project?.name} (${t.project?.mode ?? 'full'})`;
     lines.push(`${mark(t)}${t.id}  ${t.state.padEnd(9)}  ${who}  ${what}  "${t.title}"  ${when(t.updatedAt)}${notes ? `  ${notes} note${notes === 1 ? '' : 's'}` : ''}${t.after?.taskId && t.state !== 'waiting' ? `  after ${t.after.taskId}` : ''}`);
-    if (side === 'reported') lines.push(t.state === 'delivered' ? `        the run's result: orbit pull ${t.id} brings the work home; orbit close ${t.id} accepts it (or the Desk)${fyiOf?.(t.id) ? `; its FYI: orbit clear ${fyiOf(t.id)}` : ''}` : `        the run's result (${t.state})${t.state === 'closed' ? ': accepted' : ': a changes round is on it'}`); // §73.2
+    if (side === 'reported') lines.push(t.state === 'delivered' ? `        the run's result: orbit pull ${t.id} brings the work home; orbit close ${t.id} accepts it (or the Desk)${fyiOf?.(t.id) ? `; its FYI: orbit clear ${fyiOf(t.id)}` : ''}` : `        the run's result (${t.state})${t.state === 'closed' ? ': accepted' : t.state === 'cancelled' ? '' : ': a changes round is on it'}`); // §73.2
     if (isRelayed(t)) lines.push(`        relayed from the Console ${when(t.relay.at)}${t.relay.seen ? ' (picked up)' : ''}: orbit steer ${t.id} "…" or orbit cancel ${t.id}`); // §53.4
     if (t.state === 'cancelled') lines.push(`        ${cancelWords(t)}`); // §53.8
     if (t.state === 'waiting') lines.push(`        waiting on ${t.after?.taskId ?? '?'}; it starts when that task delivers${t.after?.auto ? ' (stacked by Mission Control: the same folders)' : ''}`);
@@ -254,16 +317,43 @@ export function formatInbox(items, seat, { mark = () => '', fyiOf = null } = {})
 /** §74.4.1: the line `orbit inbox --no-runs` prints where the run rows would be. */
 export const RUNS_SKIPPED_LINE = 'run results and landings: left out (--no-runs); orbit inbox without it lists them';
 
+/** §75.5: what a run prints in place of the inbox when this session (any of its agents: they share its id) asked the same `n` seconds ago. Never that nothing is new. */
+export const askedLine = (n) => `Nothing asked: this session (or another of its agents) read its inbox ${n} s ago, and no orbit watch on this device got a ring since. If one is armed, wait for its ring; if not, arm it and, after its armed line, run orbit inbox once. orbit inbox --fresh asks now.`;
+
+/**
+ * §75.5: the key of this run's question as `session` (§52.3's SessionIn) asks it, with the marks as they were before its first call
+ * (marksNow), or null when it can't be told (the run asks).
+ */
+function questionKey(args, seat, session, marks) {
+  try {
+    return keyOf([mcBaseUrl(), seat.seatId, readPerson()?.uid, args.station, session.claudeSessionId, session.id, Boolean(args.all), Boolean(args.old), Boolean(args.fyi), args.runs !== false, args.limit, args['items-limit'], marks]);
+  } catch {
+    return null;
+  }
+}
+
 const num = (v, dflt) => (v !== undefined && v !== true ? Number(v) : dflt);
 
 export async function run(argv) {
-  const args = parseArgs(argv, { booleans: ['json', 'all', 'fyi', 'runs'] });
+  const args = parseArgs(argv, { booleans: ['json', 'all', 'old', 'fresh', 'fyi', 'runs'] });
   const runs = args.runs !== false; // §74.4.1: --no-runs
   const seat = requireSeat();
   const itemsLimit = num(args['items-limit'], 50);
   if (!Number.isInteger(itemsLimit) || itemsLimit < 1 || itemsLimit > 100) throw Object.assign(new Error('--items-limit must be an integer from 1 to 100'), { exitCode: 2 });
+  // §75.5: a second run within a minute asks nothing
+  const session = args.json ? null : sessionIn();
+  // only a ground seat's runs are kept: an Orbiter is rung by its doorbell (a GitHub comment), which never marks this device
+  const kept = !args.json && isGroundSeat(seat);
+  const marks = kept ? marksNow() : null; // read once: a mark during this run changes the next run's key
+  const key = kept ? questionKey(args, seat, session, marks) : null;
+  const ago = key && !args.fresh ? askedAgo(key) : null;
+  if (ago !== null) {
+    console.log(askedLine(ago));
+    return 0;
+  }
+  const askedAt = key ? startAsking() : null; // before the first call: a ring while this run reads is later than it
   const [fetched, items] = await Promise.all([
-    fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all) }),
+    fetchInbox(seat, { limit: num(args.limit, 50), all: Boolean(args.all), old: Boolean(args.old) }),
     fetchItems(args, { fyi: Boolean(args.fyi), limit: itemsLimit, runs }),
   ]);
   const order = bySession(fetched, items.items, seat); // §52.7
@@ -282,6 +372,7 @@ export async function run(argv) {
       ...(runs ? items.landings?.length && { landings: items.landings } : { landings: null, runs: 'skipped' }), // §73.7: only when there is one; §74.4.1
       ...(items.runsError && { runsError: items.runsError }), // §74.4.2
       ...(fetched.cut?.length && { cut: fetched.cut }), // §93.13
+      ...(fetched.deliveredSince && { deliveredSince: fetched.deliveredSince }), // §68.9
       tasks: tasks.map((i) => ({ ...i.task, latestReport: i.latestReport, side: i.side, notes: i.notes, ...(i.steer && { steer: i.steer.body.slice(7) }), ...(i.unread && { unread: true }) })), // §90.6
     }, null, 2));
     await seenAfter(tasks, order, seat);
@@ -298,8 +389,13 @@ export async function run(argv) {
   out.push(...(items.items
     ? formatItems(items.items.filter((it) => !((isRunResult(it) || isLanding(it)) && shown.has(it.id))), { more: items.more, fyi: Boolean(args.fyi), mark: order.itemMark })
     : [`items: not shown (${items.error.message})${items.error.hint ? `; ${items.error.hint}` : ''}`]));
-  out.push('', 'tasks:', ...(fetched.cut ?? []).map(cutLine), formatInbox(tasks, seat, { mark: (t) => order.taskMark(t), fyiOf: (id) => resultFyi.get(id) ?? null }));
+  out.push('', 'tasks:', ...(fetched.cut ?? []).map(cutLine), formatInbox(tasks, seat, { mark: (t) => order.taskMark(t), fyiOf: (id) => resultFyi.get(id) ?? null }), ...(fetched.deliveredSince ? [OLD_LINE] : [])); // §68.9
   console.log(out.join('\n'));
+  if (key && fetched.whole && (items.items || items.error.code === 'not_signed_in') && !items.runsError && !items.runsLost) {
+    // the first answer names a new Claude session's Orbit session: the next run asks as that one; one that changed since isn't kept
+    const next = sessionIn();
+    if (session.id === null || session.id === next.id) keepAsked(session.id === next.id ? key : questionKey(args, seat, next, marks), askedAt);
+  }
   await seenAfter(tasks, order, seat); // §53.3: after the output, so it never holds it
   return 0;
 }

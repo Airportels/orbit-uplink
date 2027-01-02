@@ -1182,17 +1182,29 @@ function knownInput(args, argv) {
 /** §91.3 (R39, Uplink 0.22.4, t-10413): only a person's device sends a task. */
 export const SEND_NOT_GROUND = "only a person's device sends a task: this seat is an Orbiter";
 
+// §91.3: a seat that isn't a ground seat (an Orbiter enrolled with a token, M5) is told so before any other check, call, clone
+// check or bundle: a new send, --to-repo, --formation and --resume alike. A file with no `kind` is a ground seat (isGroundSeat);
+// a device with no seat file (or one that can't be read) is answered as before, its usage errors included. Only a plain object can be
+// an Orbiter's seat: a file that holds `"x"`, `1`, `true` or `[]` is answered as before too (NIT-1 of 0.22.4's review, t-14353).
+function notGroundSeat() {
+  let local = null;
+  try { local = readSeat(); } catch { local = null; }
+  return local !== null && typeof local === 'object' && !Array.isArray(local) && !isGroundSeat(local);
+}
+
+/** §91.3, §75.5: a send that is answered before it does anything (--help, or a seat that isn't a ground seat) writes nothing, not even bin/orbit.js's mark "ask again". */
+export function changesNothing(argv) {
+  try {
+    return Boolean(parseArgs(argv, { booleans: SEND_BOOLEANS, aliases: { h: 'help' } }).help) || notGroundSeat();
+  } catch {
+    return false; // a usage error: marked, as every failing send
+  }
+}
+
 export async function run(argv) {
   const args = parseArgs(argv, { booleans: SEND_BOOLEANS, aliases: { h: 'help' } });
   if (args.help) { process.stdout.write(SEND_HELP); return 0; } // before the seat: help needs none
-  // §91.3: a seat that isn't a ground seat (an Orbiter enrolled with a token, M5) is told so before any other check, call, clone
-  // check or bundle: a new send, --to-repo, --formation and --resume alike. A file with no `kind` is a ground seat (isGroundSeat);
-  // a device with no seat file (or one that can't be read) is answered as before, its usage errors included. Only a plain object can be
-  // an Orbiter's seat: a file that holds `"x"`, `1`, `true` or `[]` is answered as before too (NIT-1 of 0.22.4's review, t-14353).
-  let local = null;
-  try { local = readSeat(); } catch { local = null; }
-  const plain = local !== null && typeof local === 'object' && !Array.isArray(local);
-  if (plain && !isGroundSeat(local)) throw new OrbitError(SEND_NOT_GROUND, { code: 'not_ground_seat', exitCode: 1 });
+  if (notGroundSeat()) throw new OrbitError(SEND_NOT_GROUND, { code: 'not_ground_seat', exitCode: 1 }); // §91.3
   knownInput(args, argv); // §93.15 (V1767, V1794): before every other check, for every way and --resume
   const say = (m) => { if (!args.json) console.log(m); };
   if (args.space !== undefined && (args.space === true || String(args.space).trim() === '')) throw new OrbitError(`--space needs a station (a space) id\nusage: ${USAGE}`, { exitCode: 2 });

@@ -10,6 +10,8 @@
 // --all together or neither, --include-spares without --all, more than one id) exit 2 with the usage line before any call. Every
 // 200 exits 0: one line per row of `results` in the Console's words (§54.4), and with --all the summary from `counts`; --json prints
 // Mission Control's answer as it came.
+// With --all Mission Control goes through the Orbiters one by one, up to 60 s: the call waits 70 (Uplink 0.24.0, t-20812); with no answer
+// all the same, or a 5xx, it may still be at it, and the error says so in place of "unreachable" (exit 1).
 // §82.7 (Uplink 0.21.22): a paused row's state (table and --json) is `paused`, or `pausing` while it still finishes its task, from
 // OrbiterRow.pause (82.6; pause.js pauseState); any other row's is liveState's.
 // §97.4 (Uplink 0.23.0, R48 2.12): a row with `overdue` (Mission Control 0.24.12) reads `quiet` in place of `idle` or `working`, in
@@ -35,6 +37,9 @@ const UPDATE_HINTS = {
   not_owner: 'only the station owner can update every Orbiter; name one with orbit orbiters update <id>',
   system_orbiter: 'a System Orbiter updates from its service wait (§58.6)',
 };
+/** How long `update --all` waits: longer than Mission Control's own 60 s for the call. */
+const ALL_MS = 70_000;
+const ALL_LATE = "Mission Control didn't answer in time. It may still be asking the Orbiters to update, one by one. Look at their versions in the Console in a few minutes, before you run this again";
 /** A Mission Control without the call (older than 0.17.0): the platform's 404 page, not Mission Control's own JSON. */
 const NO_UPDATE_CALL = 'this Mission Control has no update call (it needs 0.17.0)';
 
@@ -139,8 +144,9 @@ async function runUpdate(args) {
   const mc = personClient(await getIdToken());
   let r;
   try {
-    r = await mc.call('requestUplinkUpdate', body);
+    r = await mc.call('requestUplinkUpdate', body, all ? { timeoutMs: ALL_MS } : {});
   } catch (e) {
+    if (all && e instanceof McError && ((e.status === 0 && !e.neverLeft) || e.status >= 500)) throw new OrbitError(ALL_LATE, { code: e.code, exitCode: 1 });
     if (e instanceof McError && e.status === 404 && !e.body?.error?.code) e.hint = NO_UPDATE_CALL;
     else if (e instanceof McError && wordsOf(UPDATE_HINTS, e.code) && !e.hint) e.hint = wordsOf(UPDATE_HINTS, e.code);
     throw e;

@@ -6,7 +6,7 @@ allowed-tools: Bash(orbit pull:*), PowerShell(orbit.cmd pull:*), Bash(orbit usag
 
 **Usage first, when you can read it.** If this session has the Claude app's usage tool, read the plan's limits and run `orbit usage --five-hour <the 5-hour figure, 0-1> --usage <the all-models weekly figure, 0-1>` (there as `orbit.cmd usage …`), adding `--five-hour-resets` and `--weekly-resets` (ISO times) when the tool gives them. Never guess a figure or reuse one across a reset; without the tool, skip this. A failed `orbit usage` never stops the pull.
 
-Run `orbit pull $ARGUMENTS` with the Bash tool, or the PowerShell tool when Claude Code uses that (there as `orbit.cmd pull $ARGUMENTS`) (if no taskId was given, run `orbit inbox` first and ask which delivered task). It downloads the orbiter's `out.bundle` from Mission Control, verifies it and brings the work in; nothing on this computer touches the factory. Show the output.
+Run `orbit pull $ARGUMENTS` with the Bash tool, or the PowerShell tool when Claude Code uses that (there as `orbit.cmd pull $ARGUMENTS`) (if no taskId was given, run `orbit inbox` first and ask which delivered task; when it prints "Nothing asked", take the list that this session read a moment ago, or run `orbit inbox --fresh` once if you haven't seen it). It downloads the orbiter's `out.bundle` from Mission Control, verifies it and brings the work in; nothing on this computer touches the factory. Show the output.
 
 Then:
 - **own-repo, full mode**: the work is on local branch `orbit/<taskId>`. Show `git log --oneline <current>..orbit/<taskId>` and offer to review the diff. Merging into the user's branch, and any push to their origin, is the user's own git action; Orbit never pushes to their origin.
